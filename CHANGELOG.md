@@ -3,6 +3,27 @@
 Notable changes per release. Every release, with its downloadable assets, is on
 [GitHub Releases](https://github.com/adrifer/winix/releases).
 
+## 0.5.0
+
+- **Windows removes the files and links it created:** `winix switch` now
+  tracks `windows.file.text`, `symlink` and `copy` (and the PowerShell profile
+  and Terminal settings built on them) like packages and startup entries. Once
+  a file Winix created is no longer declared, `winix plan` lists it as
+  `- remove` and `switch` removes it after asking (`--yes` accepts); for a link
+  only the link goes, never what it points to. Files that were already there
+  are adopted and never removed; a changed one (other content, or a link that
+  points elsewhere) is refused as "externally modified"; anything another host
+  or checkout still declares stays. A file Winix replaced (the original moved
+  to `.bak`) is Winix's; one that already matched its declaration is adopted.
+  `winix state forget file <path>` releases one. Elevated files, `recursive`
+  links, copies of a folder and `.wslconfig` are not tracked.
+- **Files made by earlier versions are taken over once:** on the first switch,
+  a file with no record that is already exactly as declared (a link to its
+  source inside the config folder, a text file with the declared content, a
+  copy identical to its source) is recorded as created by Winix.
+- Winix 0.4.3 and earlier refuse an ownership record that lists files, so
+  update every checkout on the machine together.
+
 ## 0.4.3
 
 - **Replacing existing file targets no longer blocks a switch:** an existing
