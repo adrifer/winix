@@ -8,7 +8,7 @@ import { standaloneRuntime } from "../../runtime.ts";
 import { createHash } from "node:crypto";
 import type { WindowsOptions } from "../../types/index.ts";
 import {
-  inspectResources, managedResourceLabel, managedWindowsResources, nativeWindowsStateAdapter, reconcileWindows,
+  inspectResources, managedResourceLabel, managedWindowsFiles, managedWindowsResources, nativeWindowsStateAdapter, reconcileWindows,
   type ManagedResource, type PlannedRemoval,
   resourceKey, windowsStatePath, windowsStateOwner,
   withWindowsStateLock,
@@ -284,11 +284,22 @@ async function runSwitch(cwd: string, opts: SwitchOptions): Promise<void> {
       await runCommand(command[0], command.slice(1), { dry: opts.dry });
     };
     if (statePath) {
-      const desired = managedWindowsResources(selected);
+      // Files and links are tracked by their path on this machine, so it expands them first.
+      const { files, retained } = adapter.resolveFiles
+        ? await managedWindowsFiles(selected, configDir, (queries) => adapter.resolveFiles!(queries))
+        : { files: [], retained: new Set<string>() };
+      const desired = [...managedWindowsResources(selected), ...files.map((file) => file.resource)];
       const windows = selected.windows as WindowsOptions;
       const definitions: Record<string, string> = {};
+      const takeover = new Map<string, string>();
+      for (const file of files) {
+        const key = resourceKey(file.resource);
+        definitions[key] = createHash("sha256").update(file.definition).digest("hex");
+        if (file.takeover) takeover.set(key, file.takeover);
+      }
       const lock = result.windowsLock;
       for (const resource of desired) {
+        if (resource.kind === "file") continue;
         const definition = resource.kind === "package"
           ? (windows.packages?.[resource.id].anyVersion ? "version:any" : undefined) ??
             windows.packages?.[resource.id].version ?? lock?.packages[resource.id]?.version
@@ -301,7 +312,8 @@ async function runSwitch(cwd: string, opts: SwitchOptions): Promise<void> {
       const after = await reconcileWindows({
         statePath,
         owner: await windowsStateOwner(configDir, hostName),
-        desired, definitions,
+        desired, definitions, retained,
+        takeover: (resource, snapshot) => "fingerprint" in snapshot && takeover.get(resourceKey(resource)) === snapshot.fingerprint,
         packageRequirements: requirements,
         anyVersionPackages,
         dry: opts.dry,

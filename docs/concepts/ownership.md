@@ -27,11 +27,41 @@ it.
 | Package Winix installed, version changed since by something else | Refused ("externally modified"); `version: "any"` packages are uninstalled anyway |
 | Package that was installed before Winix managed it | Never uninstalled |
 | Startup app or shortcut Winix created, unchanged | Removed (a running program isn't stopped) |
-| Files, links, PowerShell modules, registry values, PATH entries | Left in place; removal isn't tracked for these yet |
+| File or link Winix created (`windows.file.text`, `symlink`, `copy`), unchanged | Removed, after you confirm. For a link, only the link: what it points to stays |
+| File or link Winix replaced (the original moved to `.bak`), unchanged | Removed, after you confirm; the `.bak` stays |
+| File or link changed since by something else (other content, or the link points elsewhere) | Refused ("externally modified") |
+| File or link that already matched its declaration before Winix managed it | Never removed (but see below for files from Winix 0.4.3 and earlier) |
+| Elevated files, `recursive` links, copies of a folder, `.wslconfig`, PowerShell modules, registry values, PATH entries | Left in place; removal isn't tracked for these |
 | A WSL distro | Never removed, nor its data |
 
 Losing the record only loses removal rights: Winix never guesses ownership from
-what's installed, from generated output or from the lock.
+what's installed, from generated output or from the lock. The one exception is
+below: files from before Winix tracked them.
+
+### Files from before Winix tracked them
+
+Winix 0.4.3 and earlier created files and links without recording them. On
+the first switch with file tracking, a file or link with no record yet that is
+already exactly as declared is recorded as created by Winix:
+
+- a link pointing exactly at its declared source, inside this checkout's
+  config folder;
+- a text file with exactly the declared content (same bytes and encoding);
+- a copy identical to its source file.
+
+The switch says so once for each:
+
+```text
+Recorded Link C:\Users\me\.config\starship.toml as created by Winix (already exactly as declared, from before Winix tracked files).
+```
+
+This is a guess, so know its edge: if you had a file before using Winix and
+copied it into your config unchanged, it's recorded too, and deleting its
+declaration later removes it. Keep such a file with
+`winix state forget file <path>` before deleting its declaration. Anything that
+differs from its declaration (a link pointing elsewhere, other content) isn't
+taken over; the switch replaces it, keeping the original in `.bak`, and owns
+the result.
 
 ## Removals are confirmed
 
@@ -51,8 +81,8 @@ Remove the item(s) marked "- remove" and continue? [y/N]
 
 Declining cancels the whole switch, with nothing applied or removed.
 `winix switch --yes` accepts removals for scripts; a non-interactive switch with
-removals requires it. A package is also only removed when no other host or
-workspace on the machine still declares it.
+removals requires it. Nothing is removed while another host or workspace on the
+machine still declares it.
 
 ## Where the record lives
 
@@ -69,9 +99,11 @@ something you want to keep, release it:
 winix state forget package winget Example.App
 winix state forget startup komorebi
 winix state forget startup-app komorebi
+winix state forget file "%USERPROFILE%\.gitconfig"
 ```
 
-It stays installed, and deleting its declaration then leaves it alone.
+It stays installed (or in place, for a file), and deleting its declaration then
+leaves it alone.
 
 **After moving the checkout**, or moving the config inside the repository
 (`dotfiles\winix` to `dotfiles`), the old owner's records stay under the old
@@ -105,3 +137,7 @@ mass uninstall.
 - Two hosts that share a package must use the same version policy for it.
 - Ownership is per Windows user on one machine; other users' Winix runs keep
   their own records.
+- Files are tracked by their path on the machine, so the same path declared by
+  two hosts or checkouts must declare the same thing.
+- Winix 0.4.3 and earlier refuse a record that lists files: once one checkout
+  on the machine switches with a newer Winix, update the others too.

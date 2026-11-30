@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { EvaluatedHost } from "../evaluator/index.ts";
 import type { WindowsOptions } from "../types/index.ts";
+import type { WinFilePath } from "../types/windows.ts";
 import { powerShellLiteral } from "../helpers/utils.ts";
+import { filePathExpression, filePathPrelude, resolveWindowsSource } from "../helpers/windows.ts";
+import { windowsSourcePath } from "../backends/windows/paths.ts";
 import { holdsWinixConfig } from "./loader.ts";
 import { captureCommand, runCommand } from "./run.ts";
 import { promptTime } from "./progress.ts";
@@ -19,7 +22,14 @@ export type ManagedResource =
   | { kind: "startup"; name: string }
   /** A windows.startup.app logon task in Task Scheduler's \Winix\ folder. */
   | { kind: "startup-app"; name: string }
-  | { kind: "package"; id: string; source: string };
+  | { kind: "package"; id: string; source: string }
+  /**
+   * A file or link from windows.file.text/symlink/copy, by its expanded absolute
+   * path. `type` is how it was declared (for labels; not part of its identity).
+   */
+  | { kind: "file"; path: string; type?: WindowsFileType };
+/** How a tracked file was declared. */
+export type WindowsFileType = "text" | "symlink" | "copy";
 export type ResourceSnapshot = { fingerprint: string } | { version: string } | null;
 interface Entry {
   resource: ManagedResource;
@@ -43,6 +53,30 @@ export interface WindowsStateAdapter {
    */
   inspectMany?(resources: ManagedResource[]): Promise<ResourceSnapshot[]>;
   remove(resource: ManagedResource, snapshot: NonNullable<ResourceSnapshot>): Promise<void>;
+  /**
+   * Expands windows.file.* targets (and sources) on this machine, aligned with
+   * `files`. Without it, files are not tracked.
+   */
+  resolveFiles?(files: WindowsFileQuery[]): Promise<ResolvedWindowsFile[]>;
+}
+
+/** A windows.file.* declaration to expand: its target and its config-resolved source. */
+export interface WindowsFileQuery {
+  target: WinFilePath;
+  source?: string;
+  /** Also hash the source when it is a file (for windows.file.copy). */
+  hashSource?: boolean;
+}
+
+export interface ResolvedWindowsFile {
+  /** The expanded, absolute target; null when it does not expand to one. */
+  path: string | null;
+  /** The expanded source, as the generated script links or copies it. */
+  source?: string;
+  /** Whether the source is a directory. */
+  sourceIsDirectory?: boolean;
+  /** With hashSource: the source file's SHA-256 (lowercase hex), when it is a file. */
+  sourceHash?: string;
 }
 
 /** Inspect several resources, batched when the adapter supports it; keyed by resourceKey. */
@@ -94,6 +128,17 @@ export interface ReconcileOptions {
   preview?(plan: { removals: PlannedRemoval[]; untouched: ManagedResource[] }): void;
   /** Whether a recorded config folder still holds a config (moved-checkout detection; tests). */
   holdsConfig?(directory: string): boolean;
+  /**
+   * Whether a desired resource with no record yet, found already in place, is
+   * recorded as created by Winix anyway. The switch passes the one-time takeover
+   * of files already exactly as declared (made before Winix tracked files).
+   */
+  takeover?(resource: ManagedResource, snapshot: NonNullable<ResourceSnapshot>): boolean;
+  /**
+   * Keys this owner still declares but does not track (such as an elevated
+   * file). Their records are kept as they are and never removed.
+   */
+  retained?: ReadonlySet<string>;
 }
 
 /** A resource Winix created that is no longer declared. */
@@ -109,13 +154,16 @@ export function managedResourceLabel(resource: ManagedResource): string {
     case "package": return `${resource.id} (${resource.source} package)`;
     case "startup": return `Startup shortcut ${resource.name}`;
     case "startup-app": return `Startup app ${resource.name} (sign-in task)`;
+    case "file": return `${resource.type === "symlink" ? "Link" : resource.type === "copy" ? "Copied file" : "File"} ${resource.path}`;
   }
 }
 
 export function resourceKey(resource: ManagedResource): string {
-  return JSON.stringify(resource.kind === "startup" || resource.kind === "startup-app"
-    ? [resource.kind, resource.name.toLowerCase()]
-    : ["package", resource.source.toLowerCase(), resource.id.toLowerCase()]);
+  switch (resource.kind) {
+    case "startup": case "startup-app": return JSON.stringify([resource.kind, resource.name.toLowerCase()]);
+    case "file": return JSON.stringify(["file", resource.path.toLowerCase()]);
+    case "package": return JSON.stringify(["package", resource.source.toLowerCase(), resource.id.toLowerCase()]);
+  }
 }
 
 export async function windowsStateOwner(configDir: string, host: string): Promise<string> {
@@ -248,6 +296,120 @@ export function managedWindowsResources(host: EvaluatedHost): ManagedResource[] 
   return resources;
 }
 
+/** A windows.file.* declaration that switch tracks. */
+export interface ManagedWindowsFile {
+  resource: Extract<ManagedResource, { kind: "file" }>;
+  /** What it declares (type, source, content, encoding), compared across owners. */
+  definition: string;
+  /**
+   * The fingerprint of the file exactly as declared: a link to its source inside
+   * this checkout, a text file with its content, or a copy of its source file.
+   * Found like that with no record (made before Winix tracked files), it is
+   * recorded as created by Winix (a one-time takeover).
+   */
+  takeover?: string;
+}
+
+/**
+ * The files and links switch tracks for removal: windows.file.text, symlink
+ * and copy, expanded on this machine. Not tracked (and never removed): elevated
+ * files, recursive links, copies of a directory and ~/.wslconfig; their keys
+ * are `retained`, so a record from before they changed is kept, not removed.
+ */
+export async function managedWindowsFiles(
+  host: EvaluatedHost, configDir: string, resolveFiles: (files: WindowsFileQuery[]) => Promise<ResolvedWindowsFile[]>,
+): Promise<{ files: ManagedWindowsFile[]; retained: Set<string> }> {
+  const declared = ((host.windows as WindowsOptions).dsc ?? []).flatMap((resource) =>
+    resource.winix?.kind === "file" && resource.winix.action !== "remove" ? [{ resource, file: resource.winix }] : []);
+  const files: ManagedWindowsFile[] = [];
+  const retained = new Set<string>();
+  if (declared.length === 0) return { files, retained };
+  const queries = declared.map(({ file }) => ({
+    target: file.target,
+    source: file.source === undefined ? undefined : resolveWindowsSource(file.source, configDir, windowsSourcePath),
+    ...(file.action === "copy" ? { hashSource: true } : {}),
+  }));
+  const resolved = await resolveFiles(queries);
+  if (resolved.length !== queries.length) throw new Error("Windows file paths could not be resolved");
+  const folders = [...new Set([win32.resolve(configDir), win32.resolve(await realpath(configDir))])];
+  const definitions = new Map<string, string>();
+  for (const [index, { resource, file }] of declared.entries()) {
+    const { path, source, sourceIsDirectory, sourceHash } = resolved[index];
+    if (!path) continue;
+    const type = file.action as WindowsFileType;
+    const managed: ManagedWindowsFile = {
+      resource: { kind: "file", path, type },
+      definition: JSON.stringify({
+        type, source: queries[index].source, content: file.content,
+        encoding: type === "text" ? file.encoding : undefined, recursive: file.recursive || undefined,
+      }),
+    };
+    const key = resourceKey(managed.resource);
+    const previous = definitions.get(key);
+    if (previous !== undefined) {
+      if (previous !== managed.definition) throw new Error(`Conflicting windows.file declarations for ${path}`);
+      continue;
+    }
+    definitions.set(key, managed.definition);
+    if (resource.elevated || file.wslConfig || (type === "symlink" && file.recursive) ||
+        (type === "copy" && sourceIsDirectory)) {
+      retained.add(key);
+      continue;
+    }
+    if (type === "symlink" && source && folders.some((folder) => inside(folder, source))) {
+      managed.takeover = fileFingerprint(`link:${source}`)!.fingerprint;
+    } else if (type === "text") {
+      const bytes = textBytes(file.content ?? "", file.encoding);
+      if (bytes) managed.takeover = fileFingerprint(`file:${createHash("sha256").update(bytes).digest("hex")}`)!.fingerprint;
+    } else if (type === "copy" && sourceHash) {
+      managed.takeover = fileFingerprint(`file:${sourceHash}`)!.fingerprint;
+    }
+    files.push(managed);
+  }
+  return { files, retained };
+}
+
+/**
+ * The bytes windows.file.text writes (Get-WinixTextBytes). ASCII with other
+ * characters is left out (undefined): .NET's replacement is not reproduced here.
+ */
+export function textBytes(content: string, encoding: "utf8" | "utf8bom" | "ascii"): Buffer | undefined {
+  if (encoding === "ascii") return /^[\x00-\x7f]*$/.test(content) ? Buffer.from(content, "ascii") : undefined;
+  const utf8 = Buffer.from(content, "utf8");
+  return encoding === "utf8bom" ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), utf8]) : utf8;
+}
+
+function inside(folder: string, path: string): boolean {
+  if (!win32.isAbsolute(path)) return false;
+  const relative = win32.relative(folder, path);
+  return relative === "" || (!relative.startsWith("..") && !win32.isAbsolute(relative));
+}
+
+/**
+ * A file's snapshot from what is at its path: "" (nothing), "link:<target>",
+ * "file:<sha256 of its content>" or "dir:" (a real directory). Link targets
+ * compare case-insensitively, as Winix's link check does.
+ */
+export function fileFingerprint(descriptor: string): { fingerprint: string } | null {
+  if (descriptor === "") return null;
+  const match = /^(link|file|dir):(.*)$/s.exec(descriptor);
+  if (!match || (match[1] === "file" && !/^[a-f0-9]{64}$/.test(match[2])) || (match[1] === "link" && !match[2])) {
+    throw new Error(`Invalid file state: ${JSON.stringify(descriptor)}`);
+  }
+  const value = match[1] === "link" ? match[2].toLowerCase() : match[2];
+  return { fingerprint: createHash("sha256").update(`${match[1]}\0${value}`).digest("hex") };
+}
+
+/** A path from `winix state forget file <path>`: %VARIABLES% expanded, made absolute. */
+export function windowsFilePath(path: string, env: NodeJS.ProcessEnv = process.env): string {
+  const expanded = path.replace(/%([^%]+)%/g, (whole, name: string) => {
+    const match = Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase());
+    return match === undefined ? whole : env[match] ?? whole;
+  });
+  if (!/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(expanded)) throw new Error(`Not an absolute Windows path: ${path}`);
+  return win32.resolve(expanded);
+}
+
 function sameSnapshot(a: ResourceSnapshot, b: ResourceSnapshot): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -279,6 +441,11 @@ function validResource(value: unknown): value is ManagedResource {
     return "name" in value && typeof value.name === "string" && value.name.length > 0 &&
       !/[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(value.name) &&
       !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value.name);
+  }
+  if ("kind" in value && value.kind === "file") {
+    return "path" in value && typeof value.path === "string" && /^(?:[a-z]:\\|\\\\[^\\])/i.test(value.path) &&
+      !/[\x00-\x1f]/.test(value.path) &&
+      (!("type" in value) || value.type === undefined || value.type === "text" || value.type === "symlink" || value.type === "copy");
   }
   return "kind" in value && value.kind === "package" &&
     "id" in value && typeof value.id === "string" && value.id.length > 0 &&
@@ -544,7 +711,9 @@ export async function reconcileWindows(opts: ReconcileOptions): Promise<Readonly
           throw new Error(`Package changed while required by another exact or legacy workspace/host: ${key}`);
         }
       }
-      if (entry?.owned && current !== null && !sameSnapshot(current, entry.snapshot)) {
+      // A still-declared file that changed is rewritten by activation (a differing
+      // one is moved to .bak first); only its removal needs it unchanged.
+      if (entry?.owned && resource.kind !== "file" && current !== null && !sameSnapshot(current, entry.snapshot)) {
         if (anyVersion && "version" in current && entry.snapshot && "version" in entry.snapshot) {
           report(`Keeping package (version: any): ${key} ${current.version}`);
           continue;
@@ -569,7 +738,7 @@ export async function reconcileWindows(opts: ReconcileOptions): Promise<Readonly
     const candidates: [string, Entry][] = [];
     for (const [key, entry] of Object.entries(state.entries)) {
       if (!entry.owners.includes(opts.owner) && entry.owners.length > 0) continue;
-      if (desired.has(key)) continue;
+      if (desired.has(key) || opts.retained?.has(key)) continue;
       const others = entry.owners.filter((owner) => owner !== opts.owner);
       if (others.length > 0) continue;
       candidates.push([key, entry]);
@@ -645,17 +814,22 @@ export async function reconcileWindows(opts: ReconcileOptions): Promise<Readonly
       }
       after.set(key, current);
     }
-    for (const entry of Object.values(state.entries)) {
+    for (const [key, entry] of Object.entries(state.entries)) {
+      if (opts.retained?.has(key)) continue;
       entry.owners = entry.owners.filter((owner) => owner !== opts.owner);
     }
     for (const [key, resource] of desired) {
       const previous = state.entries[key];
       const initial = before.get(key) ?? null;
       const current = after.get(key)!;
+      // Already in place with no record: owned only through the caller's takeover.
+      const claimed = previous === undefined && initial !== null && opts.takeover?.(resource, initial) === true;
+      if (claimed) report(`Recorded ${managedResourceLabel(resource)} as created by Winix (already exactly as declared, from before Winix tracked files).`);
       state.entries[key] = {
         resource,
         owners: [...(previous?.owners ?? []), opts.owner],
-        owned: previous?.owned === true || initial === null ||
+        // A shortcut or file that activation replaced is Winix's now (a replaced file's original is in .bak).
+        owned: previous?.owned === true || initial === null || claimed ||
           (resource.kind !== "package" && !sameSnapshot(initial, current)),
         snapshot: current,
         definition: opts.definitions[key],
@@ -670,7 +844,8 @@ export async function reconcileWindows(opts: ReconcileOptions): Promise<Readonly
     for (const [key, entry, observed] of removals) {
       // Recheck immediately before a destructive operation, not just at plan time.
       const current = await opts.adapter.inspect(entry.resource);
-      if (!sameSnapshot(current, observed)) throw new Error(`Resource changed after removal planning: ${key}`);
+      // Gone since (windows.file.remove, say): nothing to remove, only the record to drop.
+      if (current !== null && !sameSnapshot(current, observed)) throw new Error(`Resource changed after removal planning: ${key}`);
       if (current !== null) {
         await opts.adapter.remove(entry.resource, current);
         if (await opts.adapter.inspect(entry.resource) !== null) throw new Error(`Resource still exists after removal: ${key}`);
@@ -715,6 +890,100 @@ $path = Join-Path $root ${powerShellLiteral(name + ".lnk")}`;
 type PackageResource = Extract<ManagedResource, { kind: "package" }>;
 type StartupResource = Extract<ManagedResource, { kind: "startup" }>;
 type StartupAppResource = Extract<ManagedResource, { kind: "startup-app" }>;
+type FileResource = Extract<ManagedResource, { kind: "file" }>;
+
+/** What is at a path, without following a link (see fileFingerprint). */
+const FILE_DESCRIPTOR_FUNCTION = `function Get-WinixFileDescriptor([string]$Path) {
+  $info = [IO.FileInfo]::new($Path)
+  if ([int]$info.Attributes -eq -1) { return '' }
+  if ($null -ne $info.LinkTarget) { return 'link:' + $info.LinkTarget }
+  if ($info.Attributes.HasFlag([IO.FileAttributes]::Directory)) { return 'dir:' }
+  return 'file:' + (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}`;
+
+/** Descriptors of several paths in one PowerShell process. */
+async function fileDescriptors(paths: string[]): Promise<string[]> {
+  if (paths.length === 0) return [];
+  const output = await powershellAsync(`${FILE_DESCRIPTOR_FUNCTION}
+$result = @(foreach ($path in @(${paths.map(powerShellLiteral).join(", ")})) { Get-WinixFileDescriptor $path })
+ConvertTo-Json -InputObject $result -Compress`);
+  const parsed: unknown = JSON.parse(output);
+  const descriptors = Array.isArray(parsed) ? parsed : [parsed];
+  if (descriptors.length !== paths.length || !descriptors.every((value) => typeof value === "string")) {
+    throw new Error("Invalid file inventory");
+  }
+  return descriptors as string[];
+}
+
+async function fileStates(resources: FileResource[]): Promise<ResourceSnapshot[]> {
+  return (await fileDescriptors(resources.map((resource) => resource.path))).map(fileFingerprint);
+}
+
+/**
+ * Expands windows.file.* targets and sources the way the generated scripts do
+ * (known folders, %VARIABLES%), in one PowerShell process.
+ */
+export async function resolveWindowsFiles(files: WindowsFileQuery[]): Promise<ResolvedWindowsFile[]> {
+  if (files.length === 0) return [];
+  const entries = files.map((file) => `  & { Resolve-WinixManagedFile (${filePathExpression(file.target)}) ${
+    file.source === undefined ? "$null" : `(${filePathExpression(file.source)})`} ${file.hashSource ? "$true" : "$false"} }`);
+  const output = await powershellAsync(`${filePathPrelude().join("\n")}
+function Resolve-WinixManagedFile([string]$Target, $Source, [bool]$HashSource) {
+  $path = $null
+  if ([IO.Path]::IsPathFullyQualified($Target)) { $path = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Target)) }
+  $directory = ($null -ne $Source) -and (Test-Path -LiteralPath $Source -PathType Container)
+  $hash = $null
+  if ($HashSource -and $null -ne $Source -and (Test-Path -LiteralPath $Source -PathType Leaf)) {
+    $hash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  [ordered]@{ path = $path; source = $Source; sourceIsDirectory = [bool]$directory; sourceHash = $hash }
+}
+$result = @(
+${entries.join("\n")}
+)
+ConvertTo-Json -InputObject $result -Compress -Depth 3`);
+  const parsed: unknown = JSON.parse(output);
+  const resolved = Array.isArray(parsed) ? parsed : [parsed];
+  if (resolved.length !== files.length) throw new Error("Invalid file path resolution");
+  return resolved.map((value) => {
+    const { path, source, sourceIsDirectory, sourceHash } = (value ?? {}) as Record<string, unknown>;
+    if ((path !== null && typeof path !== "string") || (source !== null && source !== undefined && typeof source !== "string") ||
+        typeof sourceIsDirectory !== "boolean" ||
+        (sourceHash !== null && sourceHash !== undefined && !(typeof sourceHash === "string" && /^[a-f0-9]{64}$/.test(sourceHash)))) {
+      throw new Error("Invalid file path resolution");
+    }
+    return {
+      path: path || null, source: typeof source === "string" ? source : undefined, sourceIsDirectory,
+      ...(typeof sourceHash === "string" ? { sourceHash } : {}),
+    };
+  });
+}
+
+/**
+ * Deletes a file, or a link (never its target), if it still is what was
+ * observed. A real directory is never deleted.
+ */
+async function removeFile(resource: FileResource, snapshot: NonNullable<ResourceSnapshot>): Promise<void> {
+  if (!("fingerprint" in snapshot)) throw new Error("Missing file fingerprint for removal");
+  const [descriptor] = await fileDescriptors([resource.path]);
+  if (descriptor.startsWith("dir:")) throw new Error(`Refusing to remove real directory: ${resource.path}`);
+  if (fileFingerprint(descriptor)?.fingerprint !== snapshot.fingerprint) {
+    throw new Error(`File changed before removal: ${resource.path}`);
+  }
+  await powershellAsync(`${FILE_DESCRIPTOR_FUNCTION}
+$path = ${powerShellLiteral(resource.path)}
+$actual = Get-WinixFileDescriptor $path
+if ($actual -cne ${powerShellLiteral(descriptor)}) { throw "File changed before removal: $path" }
+if ($actual.StartsWith('link:')) {
+  # Only the link: a directory link is removed without touching what it points to.
+  if ([IO.FileInfo]::new($path).Attributes.HasFlag([IO.FileAttributes]::Directory)) { [IO.Directory]::Delete($path, $false) }
+  else { [IO.File]::Delete($path) }
+} elseif ($actual.StartsWith('file:')) {
+  [IO.File]::Delete($path)
+} else {
+  throw "Refusing to remove real directory: $path"
+}`);
+}
 
 const STARTUP_TASK_FOLDER = "\\Winix\\";
 
@@ -907,13 +1176,15 @@ export const nativeWindowsStateAdapter: WindowsStateAdapter = {
     const packages = resources.filter((resource): resource is PackageResource => resource.kind === "package");
     const startups = resources.filter((resource): resource is StartupResource => resource.kind === "startup");
     const apps = resources.filter((resource): resource is StartupAppResource => resource.kind === "startup-app");
-    const [packageSnapshots, startupSnapshots, appSnapshots] = await Promise.all([
-      inventoryPackages(packages), startupStates(startups), startupAppStates(apps),
+    const files = resources.filter((resource): resource is FileResource => resource.kind === "file");
+    const [packageSnapshots, startupSnapshots, appSnapshots, fileSnapshots] = await Promise.all([
+      inventoryPackages(packages), startupStates(startups), startupAppStates(apps), fileStates(files),
     ]);
     const states = new Map<ManagedResource, ResourceSnapshot>([
       ...packages.map((resource, index) => [resource, packageSnapshots[index]] as const),
       ...startups.map((resource, index) => [resource, startupSnapshots[index]] as const),
       ...apps.map((resource, index) => [resource, appSnapshots[index]] as const),
+      ...files.map((resource, index) => [resource, fileSnapshots[index]] as const),
     ]);
     return resources.map((resource) => states.get(resource)!);
   },
@@ -921,10 +1192,14 @@ export const nativeWindowsStateAdapter: WindowsStateAdapter = {
     // Single checks guard destructive operations: always ask DSC directly.
     if (resource.kind === "package") return (await packageStates([resource]))[0];
     if (resource.kind === "startup-app") return (await startupAppStates([resource]))[0];
+    if (resource.kind === "file") return (await fileStates([resource]))[0];
     return (await startupStates([resource]))[0];
   },
+  resolveFiles: resolveWindowsFiles,
   async remove(resource, snapshot) {
-    if (resource.kind === "package") {
+    if (resource.kind === "file") {
+      await removeFile(resource, snapshot);
+    } else if (resource.kind === "package") {
       if (!("version" in snapshot)) throw new Error(`Missing package version for uninstall: ${resource.id}`);
       assertRemovablePackageVersion(resource.id, snapshot.version);
       await runCommand("winget", [

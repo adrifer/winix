@@ -542,11 +542,22 @@ switch --update-versions accepts them all without asking (not with --locked).
 Plain apply/direct DSC scripts keep lock-based generation.
 External shortcut edits, package downgrades and exact-pin drift still block
 reconciliation; externally modified removals remain protected.
-\`winix state forget startup <name>\` or
-\`winix state forget package <winget|msstore> <id>\` releases removal ownership
+Files and links from windows.file.text/symlink/copy are tracked by expanded
+path: created ones are removed once undeclared (a link only, never its target;
+a real directory never); one Winix replaced (original to .bak) is owned too;
+one that already matched is adopted; a changed one (other content, link
+pointing elsewhere) refuses removal as externally modified. A still-declared
+file that changed is rewritten (old one to .bak). Once, a file with no record
+that is already exactly as declared (link to its source inside the config
+folder, same text bytes, copy identical to its source) is recorded as Winix's
+(made before files were tracked); state forget file keeps one.
+Elevated files, recursive links, folder copies and .wslconfig are not tracked.
+\`winix state forget startup <name>\`,
+\`winix state forget package <winget|msstore> <id>\` or
+\`winix state forget file <path>\` releases removal ownership
 without deleting the resource; --dry previews. Do not copy applied state to a
 new machine or infer ownership from version locks. Direct DSC/script activation
-bypasses this tracking. Files, modules, env and PATH cleanup are not tracked.
+bypasses this tracking. Modules, registry, env and PATH cleanup are not tracked.
 Owners are the config folder plus host. When a checkout (or its config inside
 the repository) moves, switch finds the old owner (same host, folder without a
 config, one candidate), shows it in plan and asks once to take it over (--yes
@@ -715,9 +726,9 @@ object to \`%USERPROFILE%\\.gitconfig\` with \`windows.file.text\`. Recipes live
   estimated), and a restart notice for kernel changes. The build can take
   minutes; switch reuses it and skips activation when nothing changed.
   \`plan --no-build\` only prints the nixos-rebuild command.
-- \`winix switch [--host NAME] [--dry] [--yes]\` generates and activates one host, automatically cleaning up unused owned Windows packages and startup commands.
+- \`winix switch [--host NAME] [--dry] [--yes]\` generates and activates one host, automatically cleaning up unused owned Windows packages, startup commands, files and links.
   Prune is Windows-only and uninstalls unused Winix-owned packages.
-- \`winix state forget startup <name>\` / \`winix state forget package <source> <id>\`
+- \`winix state forget startup <name>\` / \`winix state forget package <source> <id>\` / \`winix state forget file <path>\`
   releases Windows removal ownership without deleting anything; accepts --dry.
 - \`winix update [INPUTS...] [--dry] [--windows]\` updates Nix inputs or
   Windows package locks. On native Windows, plain \`winix update\` updates

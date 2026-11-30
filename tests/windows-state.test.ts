@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline/promises";
 import { describe, expect, it, vi } from "vitest";
@@ -8,9 +9,12 @@ import {
   parseAppliedState, reconcileWindows, resourceKey, forgetWindowsResource, confirmWindowsRemovals, nativeWindowsStateAdapter,
   listWindowsOwners, migrateWindowsOwner, windowsOwnerId, withWindowsStateLock, processAlive,
   findMovedWindowsOwner, parseWindowsOwner, confirmOwnerTakeover,
-  type ManagedResource, type ResourceSnapshot,
+  fileFingerprint, managedWindowsFiles, windowsFilePath, managedResourceLabel, textBytes,
+  type ManagedResource, type ResourceSnapshot, type ReconcileOptions, type WindowsFileQuery,
 } from "../src/cli/windows-state.ts";
 import type { WindowsPackageRequirement } from "../src/cli/windows-package-versions.ts";
+import type { EvaluatedHost } from "../src/evaluator/index.ts";
+import type { WinDscResource } from "../src/types/windows.ts";
 
 vi.mock("node:readline/promises", () => ({ createInterface: vi.fn() }));
 
@@ -301,7 +305,8 @@ describe("Windows applied-state reconciliation", () => {
     }));
 
     it("migrate-owner takes the old config folder in place of an id", async () => fixture(async (f) => {
-      const old = owner("/srv/old-dotfiles", "DESKTOP");
+      // Recorded as windowsStateOwner records it (on Windows, resolve adds the drive).
+      const old = owner(resolve("/srv/old-dotfiles").toLowerCase(), "DESKTOP");
       await f.apply([pkg, startup], { owner: old });
       await migrateWindowsOwner(f.statePath, "/srv/old-dotfiles/", after, { dry: false, yes: true }, () => {});
       const state = parseAppliedState(await readFile(f.statePath, "utf8"));
@@ -493,6 +498,268 @@ describe("Windows applied-state reconciliation", () => {
     await mkdir(f.statePath + ".lock");
     await expect(f.apply([])).rejects.toThrow("Cannot lock");
   }));
+});
+
+const linkTo = (target: string) => fileFingerprint(`link:${target}`)!;
+const fileWith = (hash: string) => fileFingerprint(`file:${hash.repeat(64)}`)!;
+const skillSource = "D:\\dotfiles\\skills\\bro";
+const skillLink: ManagedResource = { kind: "file", path: "C:\\Users\\me\\.copilot\\skills\\bro", type: "symlink" };
+const gitconfig: ManagedResource = { kind: "file", path: "C:\\Users\\me\\.gitconfig", type: "text" };
+/** What activation makes of each file. */
+const declaredFiles = new Map<string, ResourceSnapshot>([
+  [resourceKey(skillLink), linkTo(skillSource)],
+  [resourceKey(gitconfig), fileWith("a")],
+]);
+
+async function fileFixture(run: (fixture: {
+  statePath: string;
+  actual: Map<string, ResourceSnapshot>;
+  remove: ReturnType<typeof vi.fn>;
+  apply(desired: ManagedResource[], options?: Partial<ReconcileOptions>): Promise<unknown>;
+  entry(resource: ManagedResource): Promise<{ owned: boolean; owners: string[] } | undefined>;
+}) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), "winix-state-files-"));
+  const statePath = join(dir, "applied.json");
+  const actual = new Map<string, ResourceSnapshot>();
+  const remove = vi.fn(async (resource: ManagedResource) => { actual.delete(resourceKey(resource)); });
+  try {
+    await run({
+      statePath, actual, remove,
+      apply: (desired, options = {}) => reconcileWindows({
+        statePath, owner: "workspace-A/desktop", desired,
+        definitions: Object.fromEntries(desired.map((resource) => [resourceKey(resource), "same"])),
+        dry: false, yes: true, report: () => {},
+        adapter: { inspect: async (resource) => actual.get(resourceKey(resource)) ?? null, remove },
+        activate: async () => {
+          for (const resource of desired) actual.set(resourceKey(resource), declaredFiles.get(resourceKey(resource))!);
+        },
+        ...options,
+      }),
+      entry: async (resource) => {
+        const text = await readFile(statePath, "utf8").catch(() => undefined);
+        return text === undefined ? undefined : parseAppliedState(text).entries[resourceKey(resource)];
+      },
+    });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+describe("Windows file and link ownership", () => {
+  it("removes a link or file Winix created once undeclared, after showing it in the plan", async () => fileFixture(async (f) => {
+    await f.apply([skillLink, gitconfig]);
+    expect((await f.entry(skillLink))?.owned).toBe(true);
+    expect((await f.entry(gitconfig))?.owned).toBe(true);
+    const preview = vi.fn();
+    await f.apply([], { dry: true, preview, activate: async () => {} });
+    expect(preview).toHaveBeenCalledWith({
+      removals: [{ resource: skillLink, present: true }, { resource: gitconfig, present: true }], untouched: [],
+    });
+    expect(f.remove).not.toHaveBeenCalled();
+    await expect(f.apply([], { yes: false })).rejects.toThrow("requires removal confirmation");
+    expect(f.actual.size).toBe(2);
+    await f.apply([]);
+    expect(f.remove).toHaveBeenCalledTimes(2);
+    expect(f.actual.size).toBe(0);
+    expect(await f.entry(skillLink)).toBeUndefined();
+  }));
+
+  it("adopts a file or link that already matched, and never removes it", async () => fileFixture(async (f) => {
+    f.actual.set(resourceKey(skillLink), linkTo(skillSource));
+    f.actual.set(resourceKey(gitconfig), fileWith("a"));
+    await f.apply([skillLink, gitconfig]);
+    expect((await f.entry(skillLink))?.owned).toBe(false);
+    expect((await f.entry(gitconfig))?.owned).toBe(false);
+    const preview = vi.fn();
+    await f.apply([], { preview });
+    expect(preview).toHaveBeenCalledWith({ removals: [], untouched: [skillLink, gitconfig] });
+    expect(f.remove).not.toHaveBeenCalled();
+    expect(f.actual.size).toBe(2);
+  }));
+
+  it("owns a file or link that activation replaced (the original went to .bak)", async () => fileFixture(async (f) => {
+    f.actual.set(resourceKey(skillLink), linkTo("C:\\old-checkout\\skills\\bro"));
+    f.actual.set(resourceKey(gitconfig), fileWith("b"));
+    await f.apply([skillLink, gitconfig]);
+    expect((await f.entry(skillLink))?.owned).toBe(true);
+    expect((await f.entry(gitconfig))?.owned).toBe(true);
+    await f.apply([]);
+    expect(f.remove).toHaveBeenCalledTimes(2);
+  }));
+
+  it("refuses to remove a link that points elsewhere now, or a file with other content", async () => fileFixture(async (f) => {
+    await f.apply([skillLink, gitconfig]);
+    f.actual.set(resourceKey(skillLink), linkTo("D:\\elsewhere"));
+    await expect(f.apply([gitconfig])).rejects.toThrow("Refusing to remove externally modified resource");
+    f.actual.set(resourceKey(skillLink), linkTo(skillSource.toUpperCase()));
+    f.actual.set(resourceKey(gitconfig), fileWith("c"));
+    await expect(f.apply([skillLink])).rejects.toThrow("Refusing to remove externally modified resource");
+    expect(f.remove).not.toHaveBeenCalled();
+  }));
+
+  it("rewrites a still-declared file that changed instead of stopping, and keeps owning it", async () => fileFixture(async (f) => {
+    await f.apply([gitconfig]);
+    f.actual.set(resourceKey(gitconfig), fileWith("c"));
+    await f.apply([gitconfig]);
+    expect(f.actual.get(resourceKey(gitconfig))).toEqual(fileWith("a"));
+    expect((await f.entry(gitconfig))?.owned).toBe(true);
+  }));
+
+  it("keeps a link another workspace or host still declares", async () => fileFixture(async (f) => {
+    await f.apply([skillLink]);
+    await f.apply([skillLink], { owner: "workspace-B/laptop" });
+    await f.apply([]);
+    expect(f.remove).not.toHaveBeenCalled();
+    await f.apply([], { owner: "workspace-B/laptop" });
+    expect(f.remove).toHaveBeenCalledTimes(1);
+    expect(f.actual.size).toBe(0);
+  }));
+
+  it("takes over an unrecorded link the caller vouches for, once, and nothing else", async () => fileFixture(async (f) => {
+    const takeover = vi.fn((resource: ManagedResource, snapshot: NonNullable<ResourceSnapshot>) =>
+      resource.kind === "file" && "fingerprint" in snapshot && snapshot.fingerprint === linkTo(skillSource).fingerprint);
+    f.actual.set(resourceKey(skillLink), linkTo(skillSource));
+    f.actual.set(resourceKey(gitconfig), fileWith("a"));
+    await f.apply([skillLink, gitconfig], { takeover });
+    expect((await f.entry(skillLink))?.owned).toBe(true);
+    expect((await f.entry(gitconfig))?.owned).toBe(false);
+    await f.apply([gitconfig], { takeover });
+    expect(f.remove).toHaveBeenCalledTimes(1);
+    expect(f.actual.has(resourceKey(skillLink))).toBe(false);
+  }));
+
+  it("never takes over a link it already recorded as adopted", async () => fileFixture(async (f) => {
+    f.actual.set(resourceKey(skillLink), linkTo(skillSource));
+    await f.apply([skillLink]);
+    await f.apply([skillLink], { takeover: () => true });
+    expect((await f.entry(skillLink))?.owned).toBe(false);
+  }));
+
+  it("keeps the record of a file still declared but not tracked, and never removes it", async () => fileFixture(async (f) => {
+    await f.apply([skillLink]);
+    await f.apply([], { retained: new Set([resourceKey(skillLink)]) });
+    expect(f.remove).not.toHaveBeenCalled();
+    expect(await f.entry(skillLink)).toMatchObject({ owned: true, owners: ["workspace-A/desktop"] });
+    await f.apply([]);
+    expect(f.remove).toHaveBeenCalledTimes(1);
+  }));
+
+  it("drops the record of a file that activation deleted (windows.file.remove)", async () => fileFixture(async (f) => {
+    await f.apply([skillLink]);
+    await f.apply([], { activate: async () => { f.actual.delete(resourceKey(skillLink)); } });
+    expect(f.remove).not.toHaveBeenCalled();
+    expect(await f.entry(skillLink)).toBeUndefined();
+  }));
+
+  it("labels files and links, and keys them by path, case-insensitively", () => {
+    expect(managedResourceLabel(skillLink)).toBe("Link C:\\Users\\me\\.copilot\\skills\\bro");
+    expect(managedResourceLabel(gitconfig)).toBe("File C:\\Users\\me\\.gitconfig");
+    expect(managedResourceLabel({ kind: "file", path: "C:\\x", type: "copy" })).toBe("Copied file C:\\x");
+    expect(resourceKey({ kind: "file", path: "C:\\USERS\\ME\\.gitconfig" })).toBe(resourceKey(gitconfig));
+  });
+
+  it("validates recorded files", () => {
+    const state = (resource: object) => JSON.stringify({
+      version: 1, entries: { [resourceKey(resource as ManagedResource)]: {
+        resource, owners: ["a"], owned: true, snapshot: linkTo(skillSource), definition: "d",
+      } },
+    });
+    expect(() => parseAppliedState(state(skillLink))).not.toThrow();
+    expect(() => parseAppliedState(state({ kind: "file", path: "relative\\x" }))).toThrow("Invalid Windows applied-state entry");
+    expect(() => parseAppliedState(state({ kind: "file", path: "C:\\x", type: "junction" }))).toThrow("Invalid Windows applied-state entry");
+  });
+});
+
+describe("file fingerprints", () => {
+  it("compares link targets case-insensitively and tells links, files and directories apart", () => {
+    expect(fileFingerprint("")).toBeNull();
+    expect(linkTo("D:\\Dotfiles\\skills\\bro")).toEqual(linkTo("d:\\dotfiles\\SKILLS\\bro"));
+    expect(linkTo("D:\\dotfiles\\skills\\bro")).not.toEqual(linkTo("D:\\dotfiles\\skills\\herdr"));
+    expect(fileWith("a")).not.toEqual(linkTo("a".repeat(64)));
+    expect(fileFingerprint("dir:")).toEqual(fileFingerprint("dir:"));
+    expect(() => fileFingerprint("file:nothex")).toThrow("Invalid file state");
+    expect(() => fileFingerprint("link:")).toThrow("Invalid file state");
+    expect(() => fileFingerprint("something")).toThrow("Invalid file state");
+  });
+
+  it("expands paths given to state forget file", () => {
+    const env = { USERPROFILE: "C:\\Users\\me" };
+    expect(windowsFilePath("%userprofile%\\.copilot\\skills\\bro\\", env)).toBe("C:\\Users\\me\\.copilot\\skills\\bro");
+    expect(windowsFilePath("D:/dotfiles/x", env)).toBe("D:\\dotfiles\\x");
+    expect(() => windowsFilePath("relative\\x", env)).toThrow("Not an absolute Windows path");
+    expect(() => windowsFilePath("%MISSING%\\x", env)).toThrow("Not an absolute Windows path");
+  });
+});
+
+describe("textBytes", () => {
+  it("matches the bytes windows.file.text writes", () => {
+    expect(textBytes("\u00e9\n", "utf8")).toEqual(Buffer.from([0xc3, 0xa9, 0x0a]));
+    expect(textBytes("a", "utf8bom")).toEqual(Buffer.from([0xef, 0xbb, 0xbf, 0x61]));
+    expect(textBytes("a\r\n", "ascii")).toEqual(Buffer.from([0x61, 0x0d, 0x0a]));
+    expect(textBytes("\u00e9", "ascii")).toBeUndefined();
+  });
+});
+
+describe("managedWindowsFiles", () => {
+  const file = (action: "text" | "symlink" | "copy" | "remove", target: string, extra: {
+    source?: string; content?: string; recursive?: boolean; elevated?: boolean; wslConfig?: boolean;
+  } = {}): WinDscResource => ({
+    resourceType: "Microsoft.DSC.Transitional/PowerShellScript", name: `${action} ${target}`,
+    ...(extra.elevated ? { elevated: true } : {}),
+    winix: {
+      kind: "file", action, target, source: extra.source, content: extra.content, encoding: "utf8",
+      force: false, backup: true, recursive: extra.recursive ?? false, ...(extra.wslConfig ? { wslConfig: true } : {}),
+    },
+  });
+  const host = (dsc: WinDscResource[]) => ({ name: "desktop", windows: { dsc } }) as unknown as EvaluatedHost;
+  /** Expands %USERPROFILE%; relative targets do not expand to a path. */
+  const resolver = vi.fn(async (queries: WindowsFileQuery[]) => queries.map((query) => {
+    const target = String(query.target).replace("%USERPROFILE%", "C:\\Users\\me");
+    return {
+      path: /^[a-z]:\\/i.test(target) ? target : null,
+      source: query.source,
+      sourceIsDirectory: query.source?.endsWith("folder") ?? false,
+      ...(query.hashSource && !query.source?.endsWith("folder") ? { sourceHash: "c".repeat(64) } : {}),
+    };
+  }));
+
+  it("tracks text, links and file copies, and retains what it can't remove", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "winix-config-"));
+    try {
+      const { files, retained } = await managedWindowsFiles(host([
+        file("symlink", "%USERPROFILE%\\.copilot\\skills\\bro", { source: "./skills/bro" }),
+        file("text", "%USERPROFILE%\\.gitconfig", { content: "[user]\n" }),
+        file("text", "%USERPROFILE%\\.gitconfig", { content: "[user]\n" }),
+        file("symlink", "%USERPROFILE%\\.elsewhere", { source: "D:\\elsewhere\\x" }),
+        file("copy", "%USERPROFILE%\\tool.json", { source: "./tool.json" }),
+        file("copy", "%USERPROFILE%\\assets", { source: "./assets/folder" }),
+        file("symlink", "%USERPROFILE%\\nvim", { source: "./nvim", recursive: true }),
+        file("text", "C:\\Windows\\System32\\drivers\\etc\\hosts", { content: "x", elevated: true }),
+        file("text", "%USERPROFILE%\\.wslconfig", { content: "[wsl2]\n", wslConfig: true }),
+        file("remove", "%USERPROFILE%\\.oldrc"),
+        file("text", "relative\\x", { content: "x" }),
+      ]), configDir, resolver);
+      expect(files.map((entry) => managedResourceLabel(entry.resource))).toEqual([
+        "Link C:\\Users\\me\\.copilot\\skills\\bro",
+        "File C:\\Users\\me\\.gitconfig",
+        "Link C:\\Users\\me\\.elsewhere",
+        "Copied file C:\\Users\\me\\tool.json",
+      ]);
+      // Taken over only exactly as declared: the link into this checkout, the text, the copied source.
+      const source = resolver.mock.calls[0][0][0].source!;
+      expect(files[0].takeover).toBe(linkTo(source).fingerprint);
+      expect(files[1].takeover).toBe(fileFingerprint(`file:${createHash("sha256").update("[user]\n").digest("hex")}`)!.fingerprint);
+      expect(files[2].takeover).toBeUndefined();
+      expect(files[3].takeover).toBe(fileWith("c").fingerprint);
+      expect(resolver.mock.calls[0][0].filter((query) => query.hashSource).map((query) => query.source?.split(/[\\/]/).at(-1)))
+        .toEqual(["tool.json", "folder"]);
+      expect([...retained].sort()).toEqual([
+        "C:\\Users\\me\\.wslconfig", "C:\\Users\\me\\assets", "C:\\Users\\me\\nvim", "C:\\Windows\\System32\\drivers\\etc\\hosts",
+      ].map((path) => resourceKey({ kind: "file", path })).sort());
+      await expect(managedWindowsFiles(host([
+        file("text", "%USERPROFILE%\\.gitconfig", { content: "a" }),
+        file("text", "%USERPROFILE%\\.gitconfig", { content: "b" }),
+      ]), configDir, resolver)).rejects.toThrow("Conflicting windows.file declarations");
+    } finally { await rm(configDir, { recursive: true, force: true }); }
+  });
 });
 
 describe("applied-state lock", () => {

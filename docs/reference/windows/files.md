@@ -36,12 +36,36 @@ is relative to `winix.config.ts` ([Paths](README.md#paths)).
 ## Existing files
 
 The first time Winix takes over a file that already exists and differs, it
-moves the existing one to `<target>.bak` and puts its own in place. If that
-`.bak` already exists, the switch stops rather than overwrite it. A target that
-already matches is left alone.
+moves the existing one to `<target>.bak` and puts its own in place (next to an
+earlier `.bak` as `<target>.<timestamp>.bak`, never over it). An existing link
+is replaced instead: it holds no data, and what it points to stays. A target
+that already matches is left alone.
 
-Deleting a declaration leaves the file where it is: removal isn't tracked for
-files yet.
+A file Winix replaced this way is Winix's from then on (the `.bak` is yours). A
+file or link that already matched its declaration is adopted: Winix keeps it as
+declared but never removes it.
+
+## Deleting a declaration
+
+`winix switch` removes a file or link it created once nothing declares it any
+more, the same way it uninstalls packages: `winix plan` lists it as a
+`- remove` row and `switch` asks first (`--yes` accepts). For a link, only the
+link goes; its target and everything in it stay. It refuses, as "externally
+modified", when the file's content changed since Winix wrote it or the link
+now points elsewhere, and it keeps anything another host or checkout on the
+machine still declares.
+
+Not tracked, so left in place when undeclared: `elevate: true` files,
+`recursive` links, copies of a folder (removing them would mean deleting a
+real directory), `.wslconfig` and `windows.file.remove` targets. To keep a
+file Winix created after deleting its declaration, release it first:
+
+```powershell
+winix state forget file "%USERPROFILE%\.gitconfig"
+```
+
+The rules, and how files made by earlier Winix versions are taken over:
+[What Winix owns](../../concepts/ownership.md).
 
 ## Symlinks and Developer Mode
 

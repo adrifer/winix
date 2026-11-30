@@ -1092,7 +1092,7 @@ desktop, or write pins. Native activation remains unverified.
 
 ### Ownership and removal
 
-Native Windows `switch` reconciles startup/package ownership using a versioned,
+Native Windows `switch` reconciles startup/package/file ownership using a versioned,
 machine-local per-user inventory in `%LOCALAPPDATA%\Winix`, separate from
 version locks. Owners are canonical config-directory/host identities. After
 successful activation, new packages and created/replaced shortcuts gain removal
@@ -1117,9 +1117,31 @@ default-no lock-update prompt. Dry and noninteractive runs do not prompt or
 write observed-version pins; --yes applies only to removal confirmation. Normal
 pin resolution remains unchanged. Plain apply and direct DSC activation do not
 perform this runtime reconciliation. Removal drift checks remain conservative.
-`state forget startup <name>` or `state forget package <source> <id>` releases
-removal ownership without deleting resources or other owners' requirements;
-`--dry` previews ownership release.
+`state forget startup <name>`, `state forget package <source> <id>` or
+`state forget file <path>` releases removal ownership without deleting resources
+or other owners' requirements; `--dry` previews ownership release.
+
+Files and links from `windows.file.text`/`symlink`/`copy` are tracked by their
+expanded absolute path (resolved on the machine, compared case-insensitively),
+with a snapshot of what is there: a link's target (case-insensitive), a file's
+content hash, or a real directory. As with shortcuts, files absent before
+successful activation, or replaced by it (the original moved to `.bak` under the
+backup rules), gain removal ownership; a target that already matched stays
+adopted. Once undeclared, an owned file is deleted, or for a
+link only the link (never its target); a real directory is never deleted. A
+different link target or content refuses the removal as externally modified.
+A still-declared owned file that drifted does not block activation: it is
+rewritten under the usual backup rules. One takeover covers files created
+before tracking existed: a desired file with no record that is observed exactly
+as declared is recorded as owned (reported once). Exactly as declared means a
+link whose target is its expanded declared source inside the owner's config
+directory, a text file with the declared bytes (ASCII content with non-ASCII
+characters excluded), or a copy with its source file's content hash. Elevated files, recursive links, copies of a
+directory, `.wslconfig` and `windows.file.remove` targets are not tracked; while
+still declared, an existing record of theirs is kept unchanged and never
+removed. Different declarations of one path within a host fail; across owners
+they are conflicting shared definitions. A record that is already gone at
+removal time (for example deleted by `windows.file.remove`) is dropped.
 
 `state owners` lists stable owner IDs and recorded config-directory/host identities.
 After a checkout move or host rename, `state migrate-owner <old-owner-id> --host NEW`
@@ -1147,7 +1169,8 @@ Moving workspaces/removing hosts does not automatically release their recorded
 requirements. Coordination is limited to recorded activations by one user on
 one machine; simultaneous external installers/other Windows accounts are not
 coordinated. Direct generated-script/DSC activation bypasses ownership tracking.
-Other resource kinds are not yet tracked.
+Other resource kinds (PowerShell modules, registry values, environment
+variables, PATH entries) are not yet tracked.
 
 Planned Windows work is in the [ROADMAP](../ROADMAP.md).
 

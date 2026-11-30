@@ -17,7 +17,7 @@ import { renderSkill } from "../skill.ts";
 import { bootstrapCheckout, routeRun } from "./commands/bootstrap.ts";
 import { installWinixCommand } from "./winix-home.ts";
 import {
-  forgetWindowsResource, windowsStatePath, listWindowsOwners, migrateWindowsOwner, windowsStateOwner,
+  forgetWindowsResource, windowsStatePath, listWindowsOwners, migrateWindowsOwner, windowsStateOwner, windowsFilePath,
   type ManagedResource,
 } from "./windows-state.ts";
 import { findConfig } from "./loader.ts";
@@ -318,11 +318,13 @@ switch (command) {
         resource = { kind: "startup", name: positionals[3] };
       } else if (positionals[1] === "forget" && positionals[2] === "startup-app" && positionals.length === 4) {
         resource = { kind: "startup-app", name: positionals[3] };
+      } else if (positionals[1] === "forget" && positionals[2] === "file" && positionals.length === 4) {
+        resource = { kind: "file", path: windowsFilePath(positionals[3]) };
       } else if (positionals[1] === "forget" && positionals[2] === "package" &&
                  positionals.length === 5 && ["winget", "msstore"].includes(positionals[3])) {
         resource = { kind: "package", source: positionals[3], id: positionals[4] };
       } else {
-        throw new Error("Usage: winix state owners | state migrate-owner [<id>|<old config folder>] [--host <name>] [--dry|--yes] | state forget startup <name> [--dry] | state forget startup-app <name> [--dry] | state forget package <winget|msstore> <id> [--dry]");
+        throw new Error("Usage: winix state owners | state migrate-owner [<id>|<old config folder>] [--host <name>] [--dry|--yes] | state forget startup <name> [--dry] | state forget startup-app <name> [--dry] | state forget package <winget|msstore> <id> [--dry] | state forget file <path> [--dry]");
       }
       await forgetWindowsResource(windowsStatePath(), resource, values.dry);
     } catch (err) {
