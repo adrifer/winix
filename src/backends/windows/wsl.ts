@@ -227,10 +227,10 @@ export function wslDistroProperties(
   const setupProbe: string[] = [];
   const setupActivate: string[] = [];
   if (distro.setup) {
-    const pin = repositories[wslRepositoryKey(distro.setup)];
+    const pin = distro.setupCheckoutRevision ?? repositories[wslRepositoryKey(distro.setup)];
     if (!pin) throw new Error("Missing WSL setup repository pin. Run winix update --windows wsl-setup.");
-    setupProbe.push(...wslSetupPrelude(distro.setup, pin, distro.setupRefFromCheckout === true, true));
-    setupActivate.push(...wslSetupPrelude(distro.setup, pin, distro.setupRefFromCheckout === true));
+    setupProbe.push(...wslSetupPrelude(distro.setup, pin, true));
+    setupActivate.push(...wslSetupPrelude(distro.setup, pin));
   }
   return {
     getScript: [

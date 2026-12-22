@@ -444,11 +444,11 @@ windows.wsl.distro(name: string, spec: WinWslDistroSpec): ResourceHandle
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `repository` | `string` | HTTPS Git URL, or "self": use the tracked remote of the checkout holding winix.config.ts (SSH remotes are converted to HTTPS). With "self", `ref` defaults to the current upstream branch (or commit when detached) and `configDirectory` to the config's path within the repository. |
+| `repository` | `string` | HTTPS Git URL, or "self": use the tracked remote of the checkout holding winix.config.ts (SSH remotes are converted to HTTPS). With "self", `configDirectory` defaults to the config's path within the repository. Without an explicit `ref`, setup uses the checkout's current commit. Push that commit before provisioning a new distro. |
 | `configDirectory?` | `string` | Required unless `repository` is "self". |
 | `host` | `string \| HostDef` | Linux host to activate: its name, or the value returned by `host(...)`. |
 | `user?` | `string \| AccountUserRef` | Linux account: its name, or the factory returned by `account.user(...)`. |
-| `ref?` | `string` | Branch, tag, full ref, or immutable commit; resolved into winix-windows.lock. Defaults to HEAD. |
+| `ref?` | `string` | Branch, tag, full ref, or commit to lock. Omit for local HEAD with "self" or remote HEAD with a URL. |
 | `checkout?` | `string` | Absolute path inside the selected account's home. Defaults to <home>/dotfiles. |
 
 Returns a handle, for another resource's `dependsOn`.

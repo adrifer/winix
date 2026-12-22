@@ -138,16 +138,19 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
   const fonts = collectFontSources(windowsHosts);
   const wslImages = hasWindowsWslDistros(windowsHosts);
   const wslSetup = new Set<string>();
+  let usesCheckout = false;
   for (const host of windowsHosts) {
     for (const { winix } of (host.windows as WindowsOptions).dsc ?? []) {
-      if (winix?.kind === "wsl-distro" && winix.distro.setup) wslSetup.add(wslRepositoryKey(winix.distro.setup));
+      if (winix?.kind !== "wsl-distro" || !winix.distro.setup) continue;
+      if (winix.distro.setupCheckoutRevision !== undefined) usesCheckout = true;
+      else wslSetup.add(wslRepositoryKey(winix.distro.setup));
     }
   }
   for (const id of opts.inputs) {
     if (!floating.has(id) && !pinned.has(id) &&
         ![...modules.values()].some((module) => module.name.toLowerCase() === id.toLowerCase()) &&
         !(id === "fonts" && fonts.size > 0) &&
-        !(id === "nixos-wsl" && wslImages) && !(id === "wsl-setup" && wslSetup.size)) {
+        !(id === "nixos-wsl" && wslImages) && !(id === "wsl-setup" && (wslSetup.size || usesCheckout))) {
       throw new Error(`Windows package, PowerShell module, WSL image or setup repository "${id}" is not declared in this workspace.`);
     }
   }
@@ -162,6 +165,9 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
   let changed = windowsLockChanged(originalLock, reconciled);
 
   console.log(`Updating winix-windows.lock for ${plural(windowsHosts.length, "Windows host")}.`);
+  if (usesCheckout && opts.inputs.includes("wsl-setup")) {
+    console.log('WSL setup with "self" and no ref uses local HEAD and has no pin to update.');
+  }
   const { add, print } = windowsUpdateReport();
   for (const id of pinned.keys()) {
     const previous = originalLock.packages[id];

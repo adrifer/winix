@@ -289,17 +289,16 @@ export interface WinWslDistro {
   /** First-run setup for Winix-created distros; never run for adopted distros. */
   setup?: WinWslSetup;
   /**
-   * Internal: setup.ref was inferred from the config checkout's branch, so it
-   * is excluded from the completed-setup fingerprint (switching branches must
-   * not invalidate an already-completed distro).
+   * Internal: local HEAD for "self" without an explicit ref. Neither this
+   * revision nor the inferred branch enters the completed-setup fingerprint.
    */
-  setupRefFromCheckout?: boolean;
+  setupCheckoutRevision?: string;
 }
 
 export interface WinWslSetup {
   /** Opts into executing trusted repository/npm code inside the distro. HTTPS only; never embed credentials. */
   repository: string;
-  /** Branch, tag, full ref, or immutable commit; resolved into winix-windows.lock. Defaults to HEAD. */
+  /** Branch, tag, full ref, or commit to lock. Omit for local HEAD with "self" or remote HEAD with a URL. */
   ref?: string;
   configDirectory: string;
   host: string;

@@ -859,7 +859,10 @@ selects PowerShell's normal installed version, not necessarily the locked one.
   upstream (remote and merge ref) gives the repository and `ref`; otherwise
   `origin` and the branch name. A detached HEAD gives the commit. The remote is
   converted to HTTPS (scp/ssh forms, Azure DevOps SSH, userinfo stripped).
-  An inferred `ref` sets the internal `setupRefFromCheckout` marker and is
+  With no explicit `ref`, evaluation captures the local HEAD commit in
+  `setupCheckoutRevision`. New setup fetches that exact commit from the remote.
+  Uncommitted changes are excluded. An unavailable commit fails setup with
+  guidance to push and retry. The revision and inferred branch are both
   excluded from the completed-setup fingerprint. Explicit refs, and setups
   that do not use `"self"`, keep the original fingerprint byte for byte.
   A completed distro whose recorded fingerprint differs from the current
@@ -958,7 +961,10 @@ used, are trusted; embedded credentials are refused and
 private authentication must already work inside Linux.
 
 Optional version-1 lock section `wslRepositories` maps a SHA256 key of
-`[repository, ref]` to repository/ref/revision/resolvedAt. First apply resolves
+`[repository, ref]` to repository/ref/revision/resolvedAt for explicit URLs
+and explicit refs. Implicit self setups never require, create or refresh a
+pin, even in locked or offline mode. Existing entries remain available to
+other declarations with the same key. First apply resolves
 missing commits, explicit Windows updates refresh them (`wsl-setup` selects
 repositories alone), and dry generation never writes pins or executes the repo.
 Pins are first-run only; incomplete setup retains its original commit.
@@ -1260,8 +1266,8 @@ source. Local npm scripts remain the standard npm workflow. New init manifests
 use exact version pins.
 
 Fresh WSL setup branch refs (including resolved default HEAD) fetch full remote
-branch history and create upstream-tracking local branches at the locked
-activation commit, not the current upstream tip. Tags/commit pins remain detached.
+branch history and create upstream-tracking local branches at the selected
+activation commit. Tags/commit pins remain detached.
 Completed setups are never retroactively migrated, pulled or reapplied.
 
 #### `winix upgrade`

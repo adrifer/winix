@@ -18,7 +18,11 @@ export function checkoutWslRevision(
 ): void {
   git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
   git(["fetch", "--no-tags", "origin"]);
-  git(["fetch", "--no-tags", "origin", revision]);
+  try {
+    git(["fetch", "--no-tags", "origin", revision]);
+  } catch (error) {
+    throw new Error(`WSL setup could not fetch commit ${revision} from origin. Check access and make sure this commit has been pushed, then rerun winix switch. ${(error as Error).message}`, { cause: error });
+  }
   let branch: string | undefined;
   if (ref === "HEAD") {
     const remoteHead = git(["ls-remote", "--symref", "origin", "HEAD"]);
@@ -334,7 +338,7 @@ export async function runWslSetup(
       return JSON.parse(plans[0].slice("WINIX_PLAN:".length));
     };
     if (state.step === "initial") {
-      console.log("WSL setup: preparing the locked repository as the image's nixos user");
+      console.log("WSL setup: preparing the repository as the image's nixos user");
       const initial = passwd("nixos");
       if (!initial) throw new Error("Fresh NixOS-WSL image must provide its initial nixos account");
       await fs.mkdir(accountDirectory, { recursive: true });

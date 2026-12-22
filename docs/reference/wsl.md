@@ -81,7 +81,7 @@ declaration leaves the distro, its data and the record alone.
 ```ts
 setup: {
   repository: "self",           // or an HTTPS URL
-  ref: "main",                  // default: the remote's default branch
+  // ref: "main",               // optional, locks this branch instead of using local HEAD
   configDirectory: "winix",     // where winix.config.ts is, in the repository
   host: linuxHost,              // the Linux host to activate
   user: alice,                  // its account.user
@@ -95,7 +95,7 @@ Linux host, so the distro comes up fully configured.
 | Option | |
 |---|---|
 | `repository` | An HTTPS Git URL without credentials, or `"self"`: the remote of the checkout holding `winix.config.ts` (SSH remotes become HTTPS). |
-| `ref` | Branch, tag or commit. With `"self"`, the current branch's upstream. |
+| `ref` | Branch, tag or commit to lock. Defaults to local HEAD for `"self"` and remote HEAD for an HTTPS URL. |
 | `configDirectory` | The config's folder in the repository. With `"self"`, inferred. |
 | `host` | The Linux host, by `host()` value or name. Must be a `platforms.wsl()` host. |
 | `user` | The `account.user` to set up, by value or name. Optional when the host has a single normal user. |
@@ -105,9 +105,16 @@ Linux host, so the distro comes up fully configured.
 NixOS-WSL host with a `stateVersion`, the user is a normal user there, and the
 checkout stays in its home.
 
-**Pinned.** The first switch pins the commit to set up from in the
-`wslRepositories` section of `winix-windows.lock`; `winix update wsl-setup`
-moves it. Push your branch first: the commit is resolved on the remote.
+**Which commit runs?** With `repository: "self"` and no explicit `ref`, a new
+distro checks out the exact Git commit of the checkout containing
+`winix.config.ts`. Commit and push your changes before provisioning. Local
+edits are excluded. If the distro cannot fetch that commit, push it and
+rerun `winix switch`. An interrupted setup keeps its original commit.
+
+An HTTPS repository or an explicit `ref` still uses the `wslRepositories`
+section of `winix-windows.lock`. Run `winix update wsl-setup` to refresh
+those pins. Winix ignores older pins for implicit `"self"` setups and leaves
+them in place because another host may explicitly use the same branch.
 
 **What runs.** Inside the new distro, Git and the config preparation run as the
 image's initial `nixos` user. Setup then activates your account and the WSL
@@ -119,8 +126,9 @@ host. No password is invented and `sudo` rules aren't changed.
 you trust. Private repositories need authentication that already works inside
 the distro; setup doesn't provide credentials.
 
-When `ref` is a branch, the checkout is on that branch (at the pinned commit),
-so `git pull` inside the distro works as usual; a tag or commit stays detached.
+When the branch exists on the remote, the checkout tracks it at the selected
+commit so `git pull` inside the distro works as usual. This includes the
+upstream branch inferred for `"self"`. Tags and commit refs stay detached.
 
 **Once.** Setup runs one time per distro. A failure is resumable: switch again
 and it continues from the failed stage, never resetting a checkout with local

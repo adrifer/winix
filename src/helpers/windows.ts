@@ -7,7 +7,7 @@
 import type { Fragment, HostDef, ResourceHandle, ResourceRef } from "../core/types.ts";
 import type { AccountUserRef } from "./account.ts";
 import { getOptionalEvalContext } from "../sdk/index.ts";
-import { inferWslSetupRepository } from "./wsl-repository.ts";
+import { inferWslSetupRepository, wslCheckoutRevision } from "./wsl-repository.ts";
 import { resolve, win32, posix } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -273,9 +273,10 @@ export interface WinOptionalFeatureOpts {
 export interface WinWslSetupSpec extends Omit<WinWslSetup, "repository" | "configDirectory" | "host" | "user"> {
   /**
    * HTTPS Git URL, or "self": use the tracked remote of the checkout holding
-   * winix.config.ts (SSH remotes are converted to HTTPS). With "self", `ref`
-   * defaults to the current upstream branch (or commit when detached) and
-   * `configDirectory` to the config's path within the repository.
+   * winix.config.ts (SSH remotes are converted to HTTPS). With "self",
+   * `configDirectory` defaults to the config's path within the repository.
+   * Without an explicit `ref`, setup uses the checkout's current commit.
+   * Push that commit before provisioning a new distro.
    */
   repository: string;
   /** Required unless `repository` is "self". */
@@ -286,7 +287,7 @@ export interface WinWslSetupSpec extends Omit<WinWslSetup, "repository" | "confi
   user?: string | AccountUserRef;
 }
 
-export interface WinWslDistroSpec extends Omit<WinWslDistro, "name" | "default" | "host" | "setup" | "setupRefFromCheckout"> {
+export interface WinWslDistroSpec extends Omit<WinWslDistro, "name" | "default" | "host" | "setup" | "setupCheckoutRevision"> {
   /** Make it the default distro (`wsl` without `-d`). At most one per host; only for distros Winix creates. */
   default?: boolean;
   /** Expected Linux hostname for adoption (a name or `host(...)` value); defaults to setup.host. */
@@ -1957,7 +1958,7 @@ export const windows: WindowsHelper = {
           name, source: spec.source, installLocation: spec.installLocation, default: spec.default ?? false,
           ...(expectedHost === undefined ? {} : { host: expectedHost }),
           ...(setup === undefined ? {} : { setup: setup.setup }),
-          ...(setup?.refFromCheckout ? { setupRefFromCheckout: true } : {}),
+          ...(setup?.checkoutRevision ? { setupCheckoutRevision: setup.checkoutRevision } : {}),
         } }));
       },
     },
@@ -2196,7 +2197,7 @@ function hostName(value: string | HostDef, label: string): string {
  * Resolve the authoring form of a WSL setup into its normalized, concrete
  * shape. `repository: "self"` reads the config checkout (local Git only).
  */
-export function resolveWslSetupSpec(spec: WinWslSetupSpec): { setup: WinWslSetup; refFromCheckout: boolean } {
+export function resolveWslSetupSpec(spec: WinWslSetupSpec): { setup: WinWslSetup; checkoutRevision?: string } {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
     throw new Error("windows.wsl.distro setup must be an object");
   }
@@ -2207,7 +2208,7 @@ export function resolveWslSetupSpec(spec: WinWslSetupSpec): { setup: WinWslSetup
       spec.user.kind === "account.user" && typeof spec.user.name === "string") user = spec.user.name;
   else throw new Error("WSL setup user must be a Linux account name or an account.user(...) value");
   let { repository, ref, configDirectory } = spec;
-  let refFromCheckout = false;
+  let checkoutRevision: string | undefined;
   if (repository === "self") {
     const configDir = getOptionalEvalContext()?.configDir;
     if (!configDir) {
@@ -2215,7 +2216,7 @@ export function resolveWslSetupSpec(spec: WinWslSetupSpec): { setup: WinWslSetup
     }
     const inferred = inferWslSetupRepository(configDir);
     repository = inferred.repository;
-    refFromCheckout = ref === undefined;
+    if (ref === undefined) checkoutRevision = wslCheckoutRevision(configDir);
     ref ??= inferred.ref;
     configDirectory ??= inferred.configDirectory;
   }
@@ -2226,7 +2227,7 @@ export function resolveWslSetupSpec(spec: WinWslSetupSpec): { setup: WinWslSetup
     setup: normalizeWslSetup({
       ...spec, repository, ref, configDirectory, host, ...(user === undefined ? {} : { user }),
     } as WinWslSetup),
-    refFromCheckout,
+    checkoutRevision,
   };
 }
 

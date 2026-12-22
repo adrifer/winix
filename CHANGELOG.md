@@ -3,6 +3,12 @@
 Notable changes per release. Every release, with its downloadable assets, is on
 [GitHub Releases](https://github.com/adrifer/winix/releases).
 
+## 0.5.4
+
+- First-run WSL setup with `repository: "self"` and no explicit `ref` uses the
+  config checkout's current commit. Push it before provisioning. `winix update`
+  leaves older self pins alone. Explicit refs and external URLs remain locked.
+
 ## 0.5.3
 
 Version 0.5.2 was tagged but never published.

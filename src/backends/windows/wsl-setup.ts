@@ -65,8 +65,7 @@ export const resolveWslRepository: WindowsWslRepositoryResolver = (repository, r
 };
 
 /**
- * Fingerprint recorded when setup completes; a later mismatch refuses to touch
- * the distro. A ref inferred from the config checkout's branch is excluded, so
+ * Fingerprint recorded when setup completes. A ref inferred from the config checkout's branch is excluded, so
  * switching branches on Windows does not invalidate a completed setup.
  */
 export function wslSetupFingerprint(setup: WinWslSetup, refFromCheckout = false): string {
@@ -80,14 +79,18 @@ export function wslSetupFingerprint(setup: WinWslSetup, refFromCheckout = false)
  * test scripts that only call `Invoke-WinixWslSetup $true`.
  */
 export function wslSetupPrelude(
-  setup: WinWslSetup, pin: WindowsLockWslRepository, refFromCheckout = false, probeOnly = false,
+  setup: WinWslSetup, pin: WindowsLockWslRepository | string, probeOnly = false,
 ): string[] {
   setup = normalizeWslSetup(setup);
-  if (!validWslRepository(pin) || pin.repository !== setup.repository || pin.ref !== setup.ref) {
+  const refFromCheckout = typeof pin === "string";
+  if (refFromCheckout) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin)) throw new Error("Invalid WSL setup checkout revision");
+  } else if (!validWslRepository(pin) || pin.repository !== setup.repository || pin.ref !== setup.ref) {
     throw new Error("Missing/mismatched WSL repository pin. Run winix update --windows wsl-setup.");
   }
   const fingerprint = wslSetupFingerprint(setup, refFromCheckout);
-  const request = Buffer.from(JSON.stringify({ setup, revision: pin.revision, fingerprint })).toString("base64");
+  const revision = refFromCheckout ? pin : pin.revision;
+  const request = Buffer.from(JSON.stringify({ setup, revision, fingerprint })).toString("base64");
   const standalone = standaloneRuntime();
   let launch: string[];
   if (standalone) {

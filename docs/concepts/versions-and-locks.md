@@ -87,7 +87,7 @@ The same file has sections for everything else Winix downloads:
 | `modules` | PowerShell modules, per repository | `winix update <name>` |
 | `fonts` | Font downloads and their checksums | `winix update fonts` |
 | `wslImages` | NixOS-WSL image URLs and SHA-256, for x64 and ARM64 | `winix update nixos-wsl` |
-| `wslRepositories` | The commit a new WSL distro's first-run setup checks out | `winix update wsl-setup` |
+| `wslRepositories` | First-run WSL setup commits for HTTPS URLs or explicit refs. [Self setup](../reference/wsl.md#first-run-setup) with no ref uses local HEAD. | `winix update wsl-setup` |
 
 `winix check` warns about every pin that's missing, so a typo in a package id
 shows up before a switch tries to resolve it online.

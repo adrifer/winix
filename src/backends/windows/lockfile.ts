@@ -231,6 +231,7 @@ export function windowsLockPinGaps(lock: WindowsLock | null, evaluatedWindowsHos
     }
     for (const resource of win.dsc ?? []) {
       if (resource.winix?.kind !== "wsl-distro" || !resource.winix.distro.setup) continue;
+      if (resource.winix.distro.setupCheckoutRevision !== undefined) continue;
       const setup = resource.winix.distro.setup;
       if (pins.wslRepositories?.[wslRepositoryKey(setup)]) continue;
       gaps.push({
@@ -429,6 +430,7 @@ export function resolveWindowsWslRepositories(
   for (const host of hosts) {
     for (const resource of (host.windows as WindowsOptions).dsc ?? []) {
       if (resource.winix?.kind !== "wsl-distro" || !resource.winix.distro.setup) continue;
+      if (resource.winix.distro.setupCheckoutRevision !== undefined) continue;
       const setup = resource.winix.distro.setup;
       const key = wslRepositoryKey(setup);
       if (visited.has(key)) continue;

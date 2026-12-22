@@ -1,12 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { account, evaluate, generateNix, host, home, nix, platforms, workspace, input } from "../src/index.ts";
 import { httpsCloneUrl, inferWslSetupRepository, type GitRunner } from "../src/helpers/wsl-repository.ts";
-import { windowsWslSetupTargets } from "../src/backends/windows/wsl-setup-runtime.ts";
-import { wslSetupFingerprint } from "../src/backends/windows/wsl-setup.ts";
+import { checkoutWslRevision, windowsWslSetupTargets } from "../src/backends/windows/wsl-setup-runtime.ts";
+import { wslRepositoryKey, wslSetupFingerprint } from "../src/backends/windows/wsl-setup.ts";
+import { emptyWindowsLock, resolveWindowsWslRepositories, windowsLockPinGaps } from "../src/backends/windows/lockfile.ts";
+import { applyWorkspace } from "../src/cli/commands/apply.ts";
+import { update } from "../src/cli/commands/update.ts";
 import { wslNextSteps } from "../src/cli/commands/switch.ts";
 import type { WindowsOptions, WinWslDistro } from "../src/types/index.ts";
 import type { WinWslSetupSpec } from "../src/helpers/windows.ts";
@@ -213,20 +217,109 @@ describe('WSL setup repository "self"', () => {
       const ws = pair((linux) => ({ repository: "self", host: linux }));
       const configDir = join(root, "winix");
       await mkdir(configDir);
+      expect(() => evaluate(ws, { configDir })).toThrow("committed HEAD");
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "--no-gpg-sign", "-m", "first");
+      const head = git("rev-parse", "HEAD").trim();
       const [desktop] = evaluate(ws, { configDir });
       expect(distroOf(desktop)).toMatchObject({
         setup: { repository: "https://github.com/example/dotfiles.git", ref: "main", configDirectory: "winix", host: "wsl-work" },
-        setupRefFromCheckout: true,
+        setupCheckoutRevision: head,
       });
-      const [pinned] = evaluate(pair((linux) => ({ repository: "self", ref: "release", host: linux })), { configDir });
-      expect(distroOf(pinned).setup?.ref).toBe("release");
-      expect(distroOf(pinned).setupRefFromCheckout).toBeUndefined();
+      const [pinned] = evaluate(pair((linux) => ({ repository: "self", ref: "main", host: linux })), { configDir });
+      expect(distroOf(pinned).setup?.ref).toBe("main");
+      expect(distroOf(pinned).setupCheckoutRevision).toBeUndefined();
+      const lock = emptyWindowsLock();
+      const resolver = vi.fn(() => "a".repeat(40));
+      expect(resolveWindowsWslRepositories(lock, [desktop], resolver).changed).toBe(false);
+      expect(resolver).not.toHaveBeenCalled();
+      expect(windowsLockPinGaps(lock, [desktop]).some(gap => gap.kind === "wsl-repository")).toBe(false);
+      expect(windowsLockPinGaps(lock, [pinned]).some(gap => gap.kind === "wsl-repository")).toBe(true);
+      expect(resolveWindowsWslRepositories(lock, [desktop, pinned], resolver).changed).toBe(true);
+      expect(resolver).toHaveBeenCalledExactlyOnceWith("https://github.com/example/dotfiles.git", "main");
+      git("checkout", "--detach", head);
+      expect(distroOf(evaluate(ws, { configDir })[0])).toMatchObject({ setupCheckoutRevision: head, setup: { ref: head } });
       expect(() => evaluate(ws)).toThrow('repository "self" needs the config directory');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
     // Several real git processes; slow on a busy Windows machine.
   }, 30000);
+
+  it("uses local HEAD across commits without refreshing an existing self pin or changing the fingerprint", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "winix self setup-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" }).trim();
+    const commit = () => {
+      git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "--no-gpg-sign", "-m", "config");
+      return git("rev-parse", "HEAD");
+    };
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      git("init", "-q", "-b", "main");
+      const repository = "https://github.com/example/dotfiles.git";
+      git("remote", "add", "origin", repository);
+      const sdk = pathToFileURL(join(process.cwd(), "src", "index.ts")).href;
+      await writeFile(join(dir, "winix.config.mjs"), `
+        import { workspace, host, platforms } from ${JSON.stringify(sdk)};
+        export default workspace({ inputs: {}, hosts: [
+          host("desktop", platforms.windows(), ({ windows }) => {
+            windows.package({ id: "Microsoft.WSL", version: "3.0.5" });
+            windows.wsl();
+            windows.wsl.distro("NixOS", { source: "nixos-wsl", installLocation: "D:/WSL/NixOS",
+              setup: { repository: "self", host: "linux", user: "alice" } });
+          }),
+          host("linux", platforms.wsl({ stateVersion: "25.05" }), [{ nixos: { users: { users: { alice: { isNormalUser: true } } } } }]),
+        ] });`);
+      git("add", "winix.config.mjs");
+      const first = commit();
+      const resolveWindowsWslRepository = vi.fn(() => { throw new Error("unexpected remote lookup"); });
+      const resolveWindowsWslImage = (architecture: "x64" | "arm64") => ({
+        source: "nixos-wsl" as const, architecture, version: "2605.7.2", sha256: "f".repeat(64),
+        url: `https://github.com/nix-community/NixOS-WSL/releases/download/2605.7.2/${architecture === "x64" ? "nixos.wsl" : "nixos.aarch64.wsl"}`,
+      });
+      const options = { host: "desktop", dry: false, diff: false, resolveWindowsWslImage, resolveWindowsWslRepository };
+      const request = async () => {
+        const json = await readFile(join(dir, ".winix", "out", "desktop", "resources.json"), "utf8");
+        const encoded = /WINIX_WSL_SETUP_REQUEST='+([A-Za-z0-9+/=]+)/.exec(json)![1];
+        return JSON.parse(Buffer.from(encoded, "base64").toString());
+      };
+      await applyWorkspace(dir, options);
+      const lockPath = join(dir, "winix-windows.lock");
+      const lock = JSON.parse(await readFile(lockPath, "utf8"));
+      expect(lock.wslRepositories).toBeUndefined();
+      const initial = await request();
+      expect(initial.revision).toBe(first);
+      expect(initial.fingerprint).toBe(wslSetupFingerprint(initial.setup, true));
+      const second = commit();
+      await applyWorkspace(dir, { ...options, locked: true, offline: true });
+      expect(await request()).toMatchObject({ revision: second, fingerprint: initial.fingerprint });
+      const legacy = JSON.stringify({ ...lock, wslRepositories: {
+        [wslRepositoryKey(initial.setup)]: { repository, ref: "main", revision: first, resolvedAt: new Date().toISOString() },
+      } });
+      await writeFile(lockPath, legacy);
+      await applyWorkspace(dir, options);
+      expect((await request()).revision).toBe(second);
+      for (const inputs of [[], ["wsl-setup"]]) {
+        log.mockClear();
+        await update(dir, { windows: true, dry: false, inputs, resolveWindowsWslImage, resolveWindowsWslRepository });
+        expect(log.mock.calls.flat().join("\n")).not.toContain("WSL setup dotfiles@main");
+        expect(await readFile(lockPath, "utf8")).toBe(legacy);
+      }
+      expect(resolveWindowsWslRepository).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it("explains an unavailable commit without falling back to another revision", () => {
+    const revision = "a".repeat(40);
+    const git = vi.fn((args: string[]) => {
+      if (args.includes(revision)) throw new Error("not our ref");
+      return "";
+    });
+    expect(() => checkoutWslRevision(git, "main", revision)).toThrow(/commit a+ .*pushed/);
+    expect(git.mock.calls.some(([args]) => args[0] === "checkout")).toBe(false);
+  });
 
   it("keeps the completion fingerprint stable across inferred branches only", () => {
     const base = { repository: "https://github.com/example/dotfiles.git", ref: "main", configDirectory: "winix", host: "wsl" };

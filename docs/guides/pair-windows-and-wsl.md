@@ -77,7 +77,8 @@ export const nixosWsl = feature("nixos-wsl", ({ windows }, linuxHost: HostDef) =
 - `repository: "self"` reads the Git checkout that holds `winix.config.ts`: its
   tracked remote (SSH remotes become HTTPS), the upstream branch and the config
   directory. Use it in your own repository: `setup: { repository: "self", host:
-  linuxHost, user: alice }`.
+  linuxHost, user: alice }`. Omit `ref` to use the exact commit checked out
+  on Windows. Commit and push any local edits you want in the new distro.
 
 ## 3. Check, preview, switch
 
@@ -99,11 +100,11 @@ On the first switch Winix:
    and run `winix switch` again; Winix never restarts Windows);
 2. downloads the NixOS-WSL image pinned in `winix-windows.lock`, verifies its
    SHA-256 and imports it at `installLocation`;
-3. clones your repository at the commit pinned in `winix-windows.lock` into
+3. clones your repository at the selected commit into
    `alice`'s home and activates `wsl-work` inside the distro (the account first,
    then the full host).
 
-Push your branch before the first switch: the commit is resolved on the remote.
+An HTTPS URL or explicit `ref` selects the commit pinned in `winix-windows.lock`.
 Setup runs once. If it fails, rerun `winix switch`; it resumes from the failed
 stage and never resets a dirty checkout.
 

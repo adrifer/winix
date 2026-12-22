@@ -1,6 +1,6 @@
 // Infers a WSL setup repository from the Git checkout that holds winix.config.ts
 // (`setup: { repository: "self" }`). Only local, read-only Git queries run here;
-// the commit pin is still resolved against the remote into winix-windows.lock.
+// an implicit self ref uses the checkout's commit without a remote lookup.
 
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
@@ -25,6 +25,14 @@ const runGit: GitRunner = (args, cwd) =>
 
 function tryGit(git: GitRunner, args: string[], cwd: string): string | undefined {
   try { return git(args, cwd) || undefined; } catch { return undefined; }
+}
+
+export function wslCheckoutRevision(configDir: string, git: GitRunner = runGit): string {
+  const revision = tryGit(git, ["rev-parse", "--verify", "HEAD^{commit}"], configDir);
+  if (!revision || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) {
+    throw new Error(`WSL setup repository "self" needs a committed HEAD in ${configDir}. Commit your config and push it before provisioning.`);
+  }
+  return revision;
 }
 
 export function inferWslSetupRepository(configDir: string, git: GitRunner = runGit): InferredWslRepository {

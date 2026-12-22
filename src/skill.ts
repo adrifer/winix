@@ -466,8 +466,10 @@ through \`dependsOn\`.
   Prefer values over matching strings: host accepts the value returned by
   host(...) and user the account.user(...) factory. repository: "self" clones the
   checkout holding winix.config.ts: its tracked remote (SSH converted to HTTPS),
-  current upstream branch as ref (commit when detached; excluded from the
-  completed-setup fingerprint) and config path as configDirectory. winix check
+  current upstream branch for tracking and config path as configDirectory.
+  Without an explicit ref, "self" uses local Git HEAD with no lock entry.
+  Commit and push changes before provisioning. If fetching fails, ensure the
+  original commit is available remotely and rerun winix switch. winix check
   validates the whole setup plan offline (host, account, NixOS-WSL module,
   stateVersion, checkout inside the home). After switch, Winix prints the
   command that applies later Linux changes inside each distro.
@@ -484,14 +486,14 @@ through \`dependsOn\`.
   account-only bootstrap, assigns checkout ownership, then activates the full
   Linux host, which must set wsl.defaultUser to that account. No password or
   sudo policy is supplied. Missing external account secrets fail explicitly.
-  wslRepositories locks repository commits; refresh with
+  wslRepositories locks explicit URLs and explicit refs. Refresh them with
   winix update --windows wsl-setup. Completed setup is never reapplied or updated;
   in-progress setup retains its original commit. Failures are resumable; dirty
   or occupied checkouts/changed settings are refused, never reset or adopted.
   State lives at /var/lib/winix/wsl-setup. Inspect stale run.lock and its PID
   before manual recovery; never remove a live coordinator's lock.
   Fresh branch-based clones retain full history and an upstream-tracking branch
-  at the locked commit, even if upstream is newer. Tags/commits stay detached.
+  at the selected commit, even if upstream is newer. Tags/commits stay detached.
   Completed checkouts are never switched or migrated automatically.
   No shutdown/reboot is automatic. Fresh-image activation remains unverified.
   Omit setup to retain separate manual Linux activation.
@@ -504,7 +506,7 @@ not Windows PowerShell 5.1. Install PowerShell 7 and put pwsh on PATH before DSC
 resource discovery; declaring its package dependency is not sufficient for
 bootstrap. Set scripts guard their own changes independently of test scripts.
 
-Floating Windows packages, PowerShell modules, NixOS-WSL images and setup commits are resolved into
+Floating Windows packages, PowerShell modules, NixOS-WSL images and setup commits for explicit URLs or refs are resolved into
 \`winix-windows.lock\` on first apply; existing pins are reused without a
 resolution query. \`winix update --windows [names...]\` refreshes selected
 package/module/image/repository pins (all when omitted, nixos-wsl for images,
