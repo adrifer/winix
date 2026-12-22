@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { readWindowsLock } from "../src/backends/windows/lockfile.ts";
 import * as packageVersionPolicy from "../src/cli/windows-package-versions.ts";
@@ -794,7 +795,7 @@ describe("winix apply Windows output", () => {
       });
 
       expect(existsSync(join(dir, "winix-windows.lock"))).toBe(false);
-      expect(logs.join("\n")).toContain("resolved  Fastfetch-cli.Fastfetch winget 2.65.1 (new)");
+      expect(stripVTControlCharacters(logs.join("\n"))).toContain("New (1)\n  Fastfetch-cli.Fastfetch (winget)  2.65.1");
       expect(logs.join("\n")).toContain("Dry run: winix-windows.lock would be updated.");
     } finally {
       logSpy.mockRestore();
@@ -825,7 +826,8 @@ describe("winix apply Windows output", () => {
         resolveWindowsPackageVersion: () => "2.65.1",
       });
 
-      expect(logs.join("\n")).toContain("up to date  Fastfetch-cli.Fastfetch winget 2.65.1");
+      expect(stripVTControlCharacters(logs.join("\n"))).toContain("Up to date (1)\n  Fastfetch-cli.Fastfetch (winget)  2.65.1");
+      expect(logs.join("\n")).not.toMatch(/Updated \(|New \(|Pinned \(/);
       expect(logs.join("\n")).toContain("winix-windows.lock is already up to date.");
     } finally {
       logSpy.mockRestore();
@@ -910,9 +912,45 @@ describe("PowerShell module CLI locking", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
+  it("groups Windows updates by status even when declarations are interleaved", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "winix-update-groups-"));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await writeConfig(dir, `host("desktop", platforms.windows(), [
+        windows.package("Current.App"),
+        windows.package("New.App"),
+        windows.package({ id: "Pinned.App", version: "1.0" }),
+        windows.package("Updated.App"),
+        windows.powershell.module("Terminal-Icons"),
+      ])`);
+      await writeWindowsLock(dir, {
+        "Current.App": { source: "winget", version: "2.0" },
+        "Pinned.App": { source: "winget", version: "1.0" },
+        "Updated.App": { source: "winget", version: "1.0" },
+      });
+      await update(dir, {
+        inputs: [], dry: true, platform: "win32",
+        resolveWindowsPackageVersion: () => "2.0", resolveWindowsModuleVersion: () => "0.11.0",
+      });
+      const output = stripVTControlCharacters(log.mock.calls.flat().join("\n"));
+      expect(output).toContain([
+        "Updated (1)", "  Updated.App (winget)  1.0 → 2.0", "",
+        "New (2)", "  New.App (winget)  2.0", "  PowerShell module Terminal-Icons (PSGallery)  0.11.0", "",
+        "Pinned (1)", "  Pinned.App (inline pin)  winget 1.0", "",
+        "Up to date (1)", "  Current.App (winget)  2.0", "",
+        "1 updated, 2 new, 1 pinned, 1 up to date.",
+      ].join("\n"));
+      expect(readWindowsLock(dir)?.packages["Updated.App"].version).toBe("1.0");
+    } finally {
+      log.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("updates a named module across personal and work sources without changing unrelated pins", async () => {
     const dir = await mkdtemp(join(tmpdir(), "winix-module-work-cli-"));
     const uri = "https://packages.example.com/powershell/v3/index.json";
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       await writeConfig(dir, `
         host("personal", platforms.windows(), [
@@ -943,6 +981,8 @@ describe("PowerShell module CLI locking", () => {
         resolveWindowsModuleVersion: updateModule,
       });
       expect(updateModule).toHaveBeenCalledTimes(2);
+      expect(log.mock.calls.flat().join("\n")).toContain("Terminal-Icons (PSGallery)  0.11.0 → 0.12.0");
+      expect(log.mock.calls.flat().join("\n")).toContain("Terminal-Icons (approved)  0.11.0 → 0.12.0");
       const after = readWindowsLock(dir)!;
       expect(Object.values(after.modules!).filter((entry) => entry.version === "0.12.0")).toHaveLength(2);
       expect(after.modules?.["posh-git"]).toEqual(before.modules?.["posh-git"]);
@@ -954,6 +994,7 @@ describe("PowerShell module CLI locking", () => {
       expect(output).not.toContain("PSGallery");
       expect(output).toContain("-Repository 'approved'");
     } finally {
+      log.mockRestore();
       await rm(dir, { recursive: true, force: true });
     }
   });

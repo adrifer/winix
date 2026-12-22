@@ -3,6 +3,12 @@
 Notable changes per release. Every release, with its downloadable assets, is on
 [GitHub Releases](https://github.com/adrifer/winix/releases).
 
+## 0.5.2
+
+- Windows `winix update` groups updated and new pins first, followed by
+  inline pins and up-to-date entries. It shows module repositories, WSL
+  setup commit changes and a summary of the counts.
+
 ## 0.5.1
 
 - Windows switches report deferred MSIX upgrades as pending when winget

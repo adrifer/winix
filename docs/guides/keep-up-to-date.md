@@ -24,6 +24,12 @@ winix switch
 git commit -am "Update Windows packages"
 ```
 
+Read **Updated** and **New** first to see what changes in the lock.
+**Pinned** lists unchanged versions set directly in the config. **Up to date**
+lists the remaining pins that already match. Each PowerShell module includes
+its repository, so the same module from two feeds has two rows. A WSL setup
+commit change only affects first-time setup.
+
 To move only some pins:
 
 ```powershell

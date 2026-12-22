@@ -8,6 +8,7 @@ import {
   reconcileInlinePins,
   resolveWindowsLockEntries,
   collectWindowsModules,
+  windowsModulePin,
   resolveWindowsModuleLockEntries,
   hasWindowsWslDistros,
   resolveWindowsWslImages,
@@ -20,7 +21,8 @@ import {
 } from "../../backends/windows/lockfile.ts";
 import { resolvePowerShellModuleVersion } from "../../backends/windows/powershell.ts";
 import { resolveNixosWslImage, type WindowsWslImageResolver } from "../../backends/windows/wsl.ts";
-import { resolveWslRepository, type WindowsWslRepositoryResolver } from "../../backends/windows/wsl-setup.ts";
+import { colorEnabled, painter, plural } from "../style.ts";
+import { resolveWslRepository, wslRepositoryKey, type WindowsWslRepositoryResolver } from "../../backends/windows/wsl-setup.ts";
 import { isWindowsHost } from "../../backends/windows/index.ts";
 import {
   assertWingetResolutionSupported,
@@ -135,14 +137,17 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
   const modules = collectWindowsModules(windowsHosts);
   const fonts = collectFontSources(windowsHosts);
   const wslImages = hasWindowsWslDistros(windowsHosts);
-  const wslSetup = windowsHosts.some((host) => (host.windows as WindowsOptions).dsc?.some(
-    (resource) => resource.winix?.kind === "wsl-distro" && resource.winix.distro.setup
-  ));
+  const wslSetup = new Set<string>();
+  for (const host of windowsHosts) {
+    for (const { winix } of (host.windows as WindowsOptions).dsc ?? []) {
+      if (winix?.kind === "wsl-distro" && winix.distro.setup) wslSetup.add(wslRepositoryKey(winix.distro.setup));
+    }
+  }
   for (const id of opts.inputs) {
     if (!floating.has(id) && !pinned.has(id) &&
         ![...modules.values()].some((module) => module.name.toLowerCase() === id.toLowerCase()) &&
         !(id === "fonts" && fonts.size > 0) &&
-        !(id === "nixos-wsl" && wslImages) && !(id === "wsl-setup" && wslSetup)) {
+        !(id === "nixos-wsl" && wslImages) && !(id === "wsl-setup" && wslSetup.size)) {
       throw new Error(`Windows package, PowerShell module, WSL image or setup repository "${id}" is not declared in this workspace.`);
     }
   }
@@ -156,15 +161,13 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
   const resolveVersion = opts.resolveWindowsPackageVersion ?? resolveWingetVersion;
   let changed = windowsLockChanged(originalLock, reconciled);
 
-  console.log(`Updating winix-windows.lock for ${windowsHosts.length} Windows host(s).`);
-
-  for (const [id, pkg] of pinned) {
+  console.log(`Updating winix-windows.lock for ${plural(windowsHosts.length, "Windows host")}.`);
+  const { add, print } = windowsUpdateReport();
+  for (const id of pinned.keys()) {
+    const previous = originalLock.packages[id];
     const entry = lock.packages[id];
-    console.log(`  pinned  ${id} ${pkg.source} ${entry?.version ?? pkg.version}`);
-  }
-
-  if (selected.size === 0) {
-    console.log("  no floating Windows packages to resolve");
+    add(`${id} (inline pin)`, `${entry.source} ${entry.version}`,
+      previous && `${previous.source} ${previous.version}`, "inline");
   }
 
   const resolved = resolveWindowsLockEntries(lock, selected.values(), resolveVersion, now);
@@ -175,47 +178,60 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
   );
   lock = resolvedModules.lock;
   changed = changed || resolvedModules.changed;
+  for (const { id, source, version } of resolved.resolutions) {
+    const previous = originalLock.packages[id];
+    if (previous && previous.source !== source) {
+      add(id, `${source} ${version}`, `${previous.source} ${previous.version}`);
+    } else {
+      add(`${id} (${source})`, version, previous?.version);
+    }
+  }
+  for (const module of selectedModules) {
+    add(`PowerShell module ${module.name} (${module.repository})`,
+      windowsModulePin(lock, module)!.version, windowsModulePin(originalLock, module)?.version);
+  }
   if (wslImages && (opts.inputs.length === 0 || opts.inputs.includes("nixos-wsl"))) {
     const images = await resolveWindowsWslImages(lock, opts.resolveWindowsWslImage ?? resolveNixosWslImage, now);
     lock = images.lock;
     changed = changed || images.changed;
-    console.log(`  ${images.changed ? "resolved" : "up to date"}  NixOS-WSL images (existing distros will not be reinstalled)`);
+    for (const [key, image] of Object.entries(lock.wslImages!)) {
+      const prior = originalLock.wslImages?.[key];
+      const sameVersion = prior?.version === image.version;
+      const label = `NixOS-WSL ${image.architecture} (new distros only)`;
+      if (sameVersion && prior.sha256 !== image.sha256) {
+        add(`${label} ${image.version}`, image.sha256, prior.sha256, "hash");
+      } else if (sameVersion && prior.url !== image.url) {
+        add(label, `${image.version} (URL changed)`, prior.version);
+      } else add(label, image.version, prior?.version);
+    }
   }
 
-  if (wslSetup && (opts.inputs.length === 0 || opts.inputs.includes("wsl-setup"))) {
+  if (wslSetup.size && (opts.inputs.length === 0 || opts.inputs.includes("wsl-setup"))) {
     const repositories = resolveWindowsWslRepositories(lock, windowsHosts, opts.resolveWindowsWslRepository ?? resolveWslRepository, now);
     lock = repositories.lock;
     changed = changed || repositories.changed;
-    console.log(`  ${repositories.changed ? "resolved" : "up to date"}  WSL setup repository commits (first-run only)`);
+    for (const key of wslSetup) {
+      const pin = lock.wslRepositories![key];
+      const previous = originalLock.wslRepositories?.[key];
+      const repo = pin.repository.split("/").pop()!.replace(/\.git$/, "");
+      add(`WSL setup ${repo}@${pin.ref} (first-run only)`, pin.revision, previous?.revision, "hash");
+    }
   }
   if (fonts.size > 0 && (opts.inputs.length === 0 || opts.inputs.includes("fonts"))) {
     const result = await resolveWindowsFonts(lock, fonts.values(), opts.resolveWindowsFont ?? resolveFontSource, now);
     lock = result.lock;
     changed = changed || result.changed;
-    console.log(`  ${result.changed ? "resolved" : "up to date"}  font sources`);
-  }
-
-  for (const resolution of resolved.resolutions) {
-    if (resolution.status === "up-to-date") {
-      console.log(`  up to date  ${resolution.id} ${resolution.source} ${resolution.version}`);
-    } else if (resolution.status === "updated") {
-      console.log(
-        `  resolved  ${resolution.id} ${resolution.source} ` +
-        `${resolution.previousVersion} -> ${resolution.version}`
-      );
-    } else {
-      console.log(
-        `  resolved  ${resolution.id} ${resolution.source} ${resolution.version} (new)`
-      );
+    for (const [key, source] of fonts) {
+      const label = "provider" in source ? source.family : new URL(source.url).pathname.split("/").pop();
+      const pin = lock.fonts![key];
+      const previous = originalLock.fonts?.[key];
+      if (pin.version && (pin.version !== previous?.version || pin.sha256 === previous.sha256)) {
+        add(`Font ${label}`, pin.version, previous?.version);
+      } else add(`Font ${label}`, pin.sha256, previous?.sha256, "hash");
     }
   }
 
-  for (const resolution of resolvedModules.resolutions) {
-    const change = resolution.status === "updated"
-      ? `${resolution.previousVersion} -> ${resolution.version}` : resolution.version;
-    console.log(`  ${resolution.status === "up-to-date" ? "up to date" : "resolved"}  PowerShell module ${resolution.id} ${change}`);
-  }
-
+  print();
   if (!changed) {
     console.log("winix-windows.lock is already up to date.");
     return;
@@ -228,6 +244,34 @@ async function updateWindowsLock(cwd: string, opts: UpdateOptions): Promise<void
 
   writeWindowsLock(configDir, lock);
   console.log("✓ Updated winix-windows.lock");
+}
+
+/** One row per lock entry, in declaration order within each status. */
+function windowsUpdateReport() {
+  const groups: Record<"Updated" | "New" | "Pinned" | "Up to date", string[]> =
+    { Updated: [], New: [], Pinned: [], "Up to date": [] };
+
+  function add(label: string, value: string, previous?: string, kind?: "inline" | "hash") {
+    // Abbreviate only for display and only if the two revisions remain distinct.
+    const short = kind === "hash" && (previous === value || previous?.slice(0, 12) !== value.slice(0, 12));
+    const show = (text: string) => short ? text.slice(0, 12) : text;
+    if (previous === undefined) groups.New.push(`${label}  ${show(value)}`);
+    else if (previous !== value) groups.Updated.push(`${label}  ${show(previous)} → ${show(value)}`);
+    else groups[kind === "inline" ? "Pinned" : "Up to date"].push(`${label}  ${show(value)}`);
+  }
+
+  function print() {
+    const paint = painter(colorEnabled());
+    const summary: string[] = [];
+    for (const [heading, rows] of Object.entries(groups)) {
+      if (!rows.length) continue;
+      console.log("\n" + paint("bold", `${heading} (${rows.length})`));
+      for (const row of rows) console.log(`  ${row}`);
+      summary.push(`${rows.length} ${heading.toLowerCase()}`);
+    }
+    if (summary.length) console.log(`\n${summary.join(", ")}.`);
+  }
+  return { add, print };
 }
 
 function collectInlinePinnedPackages(

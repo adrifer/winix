@@ -509,6 +509,8 @@ Floating Windows packages, PowerShell modules, NixOS-WSL images and setup commit
 resolution query. \`winix update --windows [names...]\` refreshes selected
 package/module/image/repository pins (all when omitted, nixos-wsl for images,
 wsl-setup for setup commits); --dry reports without writing.
+Windows update output groups Updated and New pins first, then unchanged inline
+pins (Pinned) and Up to date entries. Counts refer to lock entries across hosts.
 Keep the lock in version control. Installation still requires network access
 when the locked package/module is not installed.
 \`windows.powershell.module(name, { prerelease: true })\` opts a module in to

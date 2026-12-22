@@ -357,6 +357,8 @@ export default workspace({inputs:{},hosts:[host("desktop",platforms.windows(),({
       const saved = await readFile(join(dir, "winix-windows.lock"), "utf8");
       await applyWorkspace(dir, { dry: true, diff: false, resolveWindowsWslRepository: () => { throw new Error("must reuse"); } });
       await update(dir, { windows: true, dry: true, inputs: ["wsl-setup"], resolveWindowsWslRepository: () => "b".repeat(40) });
+      expect(log.mock.calls.flat().join("\n")).toContain("WSL setup dotfiles@main (first-run only)  aaaaaaaaaaaa → bbbbbbbbbbbb");
+      expect(log.mock.calls.flat().join("\n")).toContain("1 updated, 1 pinned.");
       expect(await readFile(join(dir, "winix-windows.lock"), "utf8")).toBe(saved);
       await update(dir, { windows: true, dry: false, inputs: ["wsl-setup"], resolveWindowsWslRepository: () => "b".repeat(40) });
       expect(readWindowsLock(dir)?.wslRepositories?.[wslRepositoryKey(setup)].revision).toBe("b".repeat(40));
