@@ -20,7 +20,7 @@ import {
   runningPackagesError, type PlannedResource, type RunningProcess, type WindowsPlanChecker,
 } from "../windows-plan.ts";
 import {
-  applyWindowsBatches, formatApplySummary, nativeWindowsBatchRunner, planApplyBatches, type WindowsBatchRunner,
+  applyWindowsBatches, formatApplySummary, nativeWindowsBatchRunner, planApplyBatches, type StepResult, type WindowsBatchRunner,
 } from "../windows-apply.ts";
 import {
   buildSystem, compareNixosSystems, describeBuild, dryRunBuild, formatNixPlan, nativeNixPlanRunner, nixInstalled, nixosToplevel,
@@ -251,7 +251,9 @@ async function runSwitch(cwd: string, opts: SwitchOptions): Promise<void> {
       })) console.log(line);
     };
     if (platform === "windows" && !statePath) printPlan();
-    const activate = async (): Promise<void | { changed: boolean }> => {
+    const pending = new Set<string>();
+    let finishSummary: (() => void) | undefined;
+    const activate = async (): Promise<void | { changed: boolean; deferred?: Set<string> }> => {
       if (statePath && !opts.dry) {
         const running = new Map<string, RunningProcess[]>(planned.flatMap((entry) =>
           entry.running?.length ? [[entry.resource.package!.id, entry.running] as [string, RunningProcess[]]] : []));
@@ -268,11 +270,29 @@ async function runSwitch(cwd: string, opts: SwitchOptions): Promise<void> {
         const outcome = await applyWindowsBatches(batches, opts.windowsRunner ?? nativeWindowsBatchRunner, applyProgress());
         progress.stop();
         const labels = new Map(summaries.map((resource) => [resource.name, resource.package?.id ?? resource.label]));
-        for (const line of formatApplySummary(outcome, labels)) console.log(line);
+        const deferred = new Map<string, StepResult>();
+        for (const step of outcome.results) {
+          if (step.status !== "pending") continue;
+          const entry = planned.find(({ resource }) => resource.name === step.name);
+          const pkg = entry?.resource.package;
+          if (!pkg || entry?.action !== "upgrade") throw new Error(`Unexpected pending result for ${step.name}`);
+          deferred.set(resourceKey({ kind: "package", id: pkg.id, source: pkg.source }), step);
+        }
+        const summary = () => {
+          for (const line of formatApplySummary(outcome, labels)) console.log(line);
+        };
+        if (!deferred.size || outcome.failed.length) summary();
+        else finishSummary = () => {
+          // Registration may have completed between winget exiting and verification.
+          for (const [key, step] of deferred) {
+            if (!pending.has(key)) step.status = "applied";
+          }
+          summary();
+        };
         if (outcome.failed.length > 0) {
           throw new Error(`${plural(outcome.failed.length, "Windows change")} did not apply; fix the errors above and rerun winix switch.`);
         }
-        return { changed: outcome.results.some((entry) => entry.status === "applied") };
+        return { changed: deferred.size > 0 || outcome.results.some((entry) => entry.status === "applied"), deferred: new Set(deferred.keys()) };
       }
       if (opts.dry || !command) return;
       if (nixPlan?.same) {
@@ -322,9 +342,13 @@ async function runSwitch(cwd: string, opts: SwitchOptions): Promise<void> {
         lockHeld: true,
         knownSnapshots,
         activate,
-        verify: (work) => progress.step("Verifying the result", work, `Verified ${plural(desired.length, "managed resource")}`),
+        onPending: (key) => pending.add(key),
+        verify: (work) => progress.step("Verifying the result", work, () =>
+          `Verified ${plural(desired.length - pending.size, "managed resource")}` +
+          (pending.size ? `, ${pending.size} pending application restart` : "")),
         preview: ({ removals, untouched }) => printPlan(removals, untouched),
       });
+      finishSummary?.();
       if (!opts.dry && lock && after) {
         let expected = serializeWindowsLock(lock);
         // Only packages still at the version the plan saw can have their lock raised.
@@ -424,10 +448,12 @@ export function applyProgress(
     }
     const done = /^ {4}✓ /.test(line);
     const failed = /^ {4}✗ /.test(line);
-    if ((done || failed) && current) {
+    const deferred = /^ {4}! /.test(line);
+    if ((done || failed || deferred) && current) {
       progress.stop();
       const elapsed = progress.formatDuration(Date.now() - started);
-      print(done ? `  ✓ ${current} (${elapsed})` : `  ✗ ${current} (${elapsed}): ${line.slice(line.indexOf(": ") + 2)}`);
+      if (deferred) print(`  ! ${current} (${elapsed}) — registration deferred`);
+      else print(done ? `  ✓ ${current} (${elapsed})` : `  ✗ ${current} (${elapsed}): ${line.slice(line.indexOf(": ") + 2)}`);
       current = undefined;
       progress.spin("Applying");
       return;

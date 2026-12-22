@@ -45,7 +45,7 @@ export interface ApplyBatch {
   steps: ApplyStep[];
 }
 
-export type StepStatus = "applied" | "unchanged" | "failed" | "skipped";
+export type StepStatus = "applied" | "pending" | "unchanged" | "failed" | "skipped";
 
 export interface StepResult {
   name: string;
@@ -214,7 +214,13 @@ export async function applyWindowsBatches(
 
 export function formatApplySummary(result: ApplyResult, labels: ReadonlyMap<string, string>): string[] {
   const count = (status: StepStatus) => result.results.filter((entry) => entry.status === status).length;
-  const lines = [`Applied ${count("applied")}, already in place ${count("unchanged")}, failed ${count("failed")}, skipped ${count("skipped")}.`];
+  const pending = count("pending");
+  const lines = [`Applied ${count("applied")}, ${pending ? `pending ${pending}, ` : ""}already in place ${count("unchanged")}, failed ${count("failed")}, skipped ${count("skipped")}.`];
+  for (const entry of result.results) {
+    if (entry.status === "pending") {
+      lines.push(`  ! ${labels.get(entry.name) ?? entry.name}: Close all windows of the application and reopen it to finish the upgrade.`);
+    }
+  }
   for (const entry of result.failed) {
     lines.push(`  ✗ ${labels.get(entry.name) ?? entry.name}: ${entry.error ?? entry.status}`);
   }
@@ -268,6 +274,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('winix-apply-' + [guid]::NewGui
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
 $failed = [Collections.Generic.HashSet[string]]::new()
 $results = [Collections.Generic.List[object]]::new()
+$supportsOutputLocale = $null
 try {
   foreach ($step in $steps) {
     $blocked = @($step.dependsOn | Where-Object { $failed.Contains($_) })
@@ -287,8 +294,21 @@ try {
           $arguments = @($verb, '--id', $step.package.id, '--exact', '--source', $step.package.source,
             '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
           if ($step.package.version) { $arguments += @('--version', $step.package.version) }
+          if ($verb -eq 'upgrade') {
+            # Probe once per batch. Older clients lack this option; never retry a real upgrade.
+            if ($null -eq $supportsOutputLocale) {
+              $help = Invoke-WinixNative 'winget' @('upgrade', '--help')
+              $supportsOutputLocale = $help.Code -eq 0 -and [bool]($help.Lines -match '--output-locale\b')
+            }
+            if ($supportsOutputLocale) { $arguments += @('--output-locale', 'en-US') }
+          }
           $run = Invoke-WinixNative 'winget' $arguments
           if ($run.Code -ne 0) { throw ("winget " + $verb + " exited with code " + $run.Code + ": " + (Get-WinixTail $run.Lines)) }
+          # Winget InstallFlowRegistrationDeferred. Unrecognized output gets normal strict verification.
+          if ($verb -eq 'upgrade' -and ($run.Lines -cmatch '^\s*Successfully installed\. Restart the application to complete the upgrade\.\s*$')) {
+            $status = 'pending'
+            Write-WinixLog ("    ! " + $step.label + " (registration deferred)")
+          }
         }
         'script' {
           if ($step.shell -eq 'powershell') {
@@ -349,7 +369,7 @@ export function parseApplyResults(text: string): StepResult[] {
   const items = Array.isArray(parsed) ? parsed : [parsed];
   return items.map((item) => {
     const { name, status, error } = item as { name?: unknown; status?: unknown; error?: unknown };
-    if (typeof name !== "string" || !["applied", "unchanged", "failed", "skipped"].includes(status as string)) {
+    if (typeof name !== "string" || !["applied", "pending", "unchanged", "failed", "skipped"].includes(status as string)) {
       throw new Error("the apply runner wrote an invalid result");
     }
     return { name, status: status as StepStatus, ...(typeof error === "string" ? { error } : {}) };

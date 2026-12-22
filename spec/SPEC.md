@@ -1445,6 +1445,13 @@ environment, settings, `elevate: true`) is batched into as few elevated runs
 as dependencies allow, normally one UAC prompt. A failure skips its
 dependents only and fails the switch after reporting every result.
 
+When a successful winget upgrade explicitly reports deferred registration
+and verification still sees the same comparable version below the floating
+target, switch reports the upgrade as pending and succeeds if other checks
+pass. It records the observed version under the usual ownership rules.
+No pending flag persists across switches. A satisfied target counts as
+applied even if winget initially reported deferral.
+
 #### `winix inspect`
 
 Introspection for debugging and agent consumption.

@@ -51,6 +51,12 @@ already has that the host doesn't declare, with lines to paste:
   `"installerTypes": ["portable", "zip"]`.
 - **Running apps**: a portable app (zip and exe tools like lazygit) can't be
   upgraded while it runs; switch asks you to close it first.
+- **Pending upgrades**: Windows can stage an MSIX update while the app is
+  open. If Winix recognizes winget's restart warning and still sees the old
+  version, it reports the upgrade as pending and continues. Close all windows
+  of the app and reopen it. The next switch checks the installed version again.
+  If winget changes or translates the warning and Winix can't recognize it,
+  an unmet version requirement still fails verification.
 - **Removal**: deleting a declaration uninstalls the package only if Winix
   installed it ([What Winix owns](../../concepts/ownership.md)).
 

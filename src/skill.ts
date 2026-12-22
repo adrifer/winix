@@ -530,6 +530,8 @@ install targets: install missing, upgrade older, keep newer without downgrading.
 An older package winget cannot find by id (installed by another installer, e.g.
 an org-provided PowerShell MSI) is kept with a plan note; uninstalling that copy
 lets the next switch install the locked winget version.
+If switch reports a pending MSIX upgrade, close all windows of the affected
+app and reopen it. The next switch checks the installed version again.
 Owned external upgrades retain ownership and refresh observed snapshots after
 successful activation; pre-installed packages remain unowned. An inline version
 is exact: existing mismatches fail explicitly before activation.

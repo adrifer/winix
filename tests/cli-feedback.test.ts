@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import {
 } from "../src/cli/windows-plan.ts";
 import {
   applyWindowsBatches, formatApplySummary, nativeWindowsBatchRunner, orderBatches, parseApplyResults, planApplyBatches,
-  type ApplyBatch, type ApplyStep, type StepResult,
+  WINDOWS_APPLY_RUNNER, type ApplyBatch, type ApplyStep, type StepResult,
 } from "../src/cli/windows-apply.ts";
 import {
   inspectResources, inventoryPackages, parsePackageInventory, parseWingetExport, type WindowsStateAdapter,
@@ -503,6 +504,31 @@ describe("Windows apply (switch)", () => {
     expect(() => parseApplyResults("nothing")).toThrow("no results");
     expect(() => parseApplyResults('WINIX-APPLY:[{"name":"a","status":"weird"}]')).toThrow("invalid result");
   });
+
+  it.runIf(process.platform === "win32")("recognizes only successful deferred upgrades in winget output", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "winix-winget-"));
+    try {
+      const runner = WINDOWS_APPLY_RUNNER.replaceAll("Invoke-WinixNative 'winget'", "Invoke-WinixNative 'Mock-Winget'")
+        .replace("function Invoke-WinixNative", `function Mock-Winget {
+          $global:LASTEXITCODE = 0
+          if ($args -contains '--help') { '  --output-locale  Output language'; return }
+          if ($args[0] -eq 'upgrade' -and $args -notcontains 'en-US') { throw 'missing locale' }
+          if ($args -contains 'failed') { $global:LASTEXITCODE = 1 }
+          if ($args -contains 'other') { 'Restart the application'; return }
+          'Successfully installed. Restart the application to complete the upgrade.'
+        }
+        function Invoke-WinixNative`);
+      await writeFile(join(dir, "runner.ps1"), runner);
+      await writeFile(join(dir, "steps.json"), JSON.stringify(["deferred", "other", "install", "failed"].map(name => ({
+        name, label: name, kind: "package", dependsOn: [],
+        package: { id: name, source: "winget", action: name === "install" ? "install" : "upgrade" },
+      }))));
+      execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", "runner.ps1", "steps.json", "results.json", "apply.log"], { cwd: dir, windowsHide: true });
+      const results = parseApplyResults(await readFile(join(dir, "results.json"), "utf8"));
+      expect(results.map(step => step.status)).toEqual(["pending", "applied", "applied", "failed"]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 15000);
 
   it.runIf(process.platform === "win32")("runs scripts natively: test, set, verify; failures skip dependents", async () => {
     const dir = await mkdtemp(join(tmpdir(), "winix-runner-"));

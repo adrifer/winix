@@ -1217,6 +1217,61 @@ describe.skipIf(process.platform !== "win32")("winix switch Windows ownership", 
     }
   });
 
+  it.each(["pending", "completed", "unexplained", "partial", "missing", "unknown"] as const)(
+    "verifies an upgrade against winget's registration result (%s)", async (mode) => {
+      const dir = await mkdtemp(join(tmpdir(), "winix-deferred-"));
+      const logs: string[] = [];
+      const log = vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.join(" ")); });
+      try {
+        await writeConfig(dir, 'host("desktop", platforms.windows(), [windows.package("Example.App")])');
+        const date = "2026-11-13T00:00:00Z";
+        await writeFile(join(dir, "winix-windows.lock"), JSON.stringify({
+          version: 1, generatedAt: date,
+          packages: { "Example.App": { version: "7", source: "winget", resolvedAt: date } },
+        }));
+        let version: string | undefined = "5";
+        const path = join(dir, "inventory.json");
+        const windowsState = { path, adapter: { inspect: async () => version ? { version } : null, remove: vi.fn() } };
+        const windowsRunner: WindowsBatchRunner = {
+          run: async (batch) => {
+            expect(batch.steps[0].package?.action).toBe("upgrade");
+            if (mode === "completed") version = "7";
+            if (mode === "partial") version = "6";
+            if (mode === "missing") version = undefined;
+            if (mode === "unknown") version = "Unknown";
+            return batch.steps.map(({ name }) => ({ name, status: mode === "unexplained" ? "applied" : "pending" }));
+          },
+        };
+        const switching = switchCommand(dir, { host: "desktop", dry: false, windowsState, windowsRunner });
+        if (mode !== "pending" && mode !== "completed") {
+          await expect(switching).rejects.toThrow(/version requirement|resource is missing/);
+          expect(logs.join("\n")).not.toContain("✓ Verified");
+          expect(existsSync(path)).toBe(false);
+          return;
+        }
+        await switching;
+        const entry = async () => JSON.parse(await readFile(path, "utf8")).entries['["package","winget","example.app"]'];
+        expect(await entry()).toMatchObject({ owned: false, snapshot: { version } });
+        expect(readWindowsLock(dir)?.packages["Example.App"].version).toBe("7");
+        if (mode === "completed") {
+          expect(logs.join("\n")).toContain("Applied 1, already in place");
+          expect(logs.join("\n")).not.toContain("pending");
+        } else {
+          expect(logs.join("\n")).toContain("Applied 0, pending 1");
+          expect(logs.join("\n")).toContain("Example.App: Close all windows");
+          expect(logs.join("\n")).toContain("Verified 0 managed resources, 1 pending");
+          version = "7";
+          const fake = fakeWindowsRunner();
+          await switchCommand(dir, { host: "desktop", dry: false, windowsState, windowsRunner: fake.runner });
+          expect(fake.runner.run).not.toHaveBeenCalled();
+          expect(await entry()).toMatchObject({ owned: false, snapshot: { version: "7" } });
+        }
+      } finally {
+        log.mockRestore();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
   it.each(["accept", "decline", "dry"] as const)("keeps a newer package without reinstalling it and %s the optional lock update", async (mode) => {
     const dir = await mkdtemp(join(tmpdir(), "winix-package-upgrade-"));
     const logs: string[] = [];

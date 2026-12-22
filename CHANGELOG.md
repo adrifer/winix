@@ -3,6 +3,12 @@
 Notable changes per release. Every release, with its downloadable assets, is on
 [GitHub Releases](https://github.com/adrifer/winix/releases).
 
+## 0.5.1
+
+- Windows switches report deferred MSIX upgrades as pending when winget
+  requests an app restart and the previous version is still installed.
+  Verification now finishes before Winix reports its success.
+
 ## 0.5.0
 
 - **Windows removes the files and links it created:** `winix switch` now

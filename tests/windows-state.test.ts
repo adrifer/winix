@@ -45,7 +45,7 @@ async function fixture(run: (fixture: {
   statePath: string;
   actual: Map<string, ResourceSnapshot>;
   apply(desired: ManagedResource[], options?: {
-    owner?: string; dry?: boolean; yes?: boolean; activate?: () => Promise<void>; definition?: string;
+    owner?: string; dry?: boolean; yes?: boolean; activate?: ReconcileOptions["activate"]; definition?: string;
     requirement?: WindowsPackageRequirement;
   }): Promise<void>;
   remove: ReturnType<typeof vi.fn>;
@@ -74,6 +74,21 @@ async function fixture(run: (fixture: {
 }
 
 describe("Windows applied-state reconciliation", () => {
+  it("keeps ownership of a pending upgrade while recording other successful changes", async () => fixture(async (f) => {
+    const key = resourceKey(pkg);
+    await f.apply([pkg], { requirement: { version: "1.0", exact: false } });
+    await f.apply([pkg, startup], {
+      requirement: { version: "2.0", exact: false },
+      activate: async () => {
+        f.actual.set(resourceKey(startup), shortcut);
+        return { changed: true, deferred: new Set([key]) };
+      },
+    });
+    const { entries } = parseAppliedState(await readFile(f.statePath, "utf8"));
+    expect(entries[key]).toMatchObject({ owned: true, snapshot: installed });
+    expect(entries[resourceKey(startup)]).toMatchObject({ owned: true, snapshot: shortcut });
+  }));
+
   it("reuses the pre-activation inventory when activation changed nothing, and returns the result", async () => {
     const dir = await mkdtemp(join(tmpdir(), "winix-state-reuse-"));
     try {

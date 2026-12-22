@@ -109,7 +109,9 @@ export interface ReconcileOptions {
    * applied) lets reconciliation reuse the snapshots it took before activation
    * instead of inventorying the machine again.
    */
-  activate(): Promise<void | { changed: boolean }>;
+  activate(): Promise<void | { changed: boolean; deferred?: ReadonlySet<string> }>;
+  /** Called only for a deferred upgrade still at its pre-switch version. */
+  onPending?(key: string): void;
   report?(message: string): void;
   /** CLI switch holds this lock across backend generation as well as activation. */
   lockHeld?: boolean;
@@ -118,7 +120,7 @@ export interface ReconcileOptions {
    * inventory. Activation-time checks and removals always inspect again.
    */
   knownSnapshots?: ReadonlyMap<string, ResourceSnapshot>;
-  /** Wraps the post-activation inventory (progress output). */
+  /** Wraps the post-activation inventory and validation (progress output). */
   verify?<T>(work: () => Promise<T>): Promise<T>;
   /**
    * Receives the planned removals before anything is confirmed or applied, so
@@ -780,40 +782,50 @@ export async function reconcileWindows(opts: ReconcileOptions): Promise<Readonly
     const outcome = await opts.activate();
     // Capture all desired outcomes before committing any new ownership.
     const after = new Map<string, ResourceSnapshot>();
-    const activated = outcome?.changed === false ? before
-      : await (opts.verify ?? ((work) => work()))(() => inspectResources(opts.adapter, [...desired.values()]));
-    for (const [key, resource] of desired) {
-      const current = activated.get(key) ?? null;
-      if (current === null) throw new Error(`Activation succeeded but managed resource is missing: ${key}`);
-      const entry = state.entries[key];
-      const requirement = resource.kind === "package" ? opts.packageRequirements?.[key] : undefined;
-      if (resource.kind === "package" && requirement) {
-        if (!("version" in current)) {
-          throw new Error(`Activation did not satisfy package version requirement: ${key}`);
+    const verify = async () => {
+      const activated = outcome?.changed === false ? before
+        : await inspectResources(opts.adapter, [...desired.values()]);
+      for (const [key, resource] of desired) {
+        const current = activated.get(key) ?? null;
+        if (current === null) throw new Error(`Activation succeeded but managed resource is missing: ${key}`);
+        const entry = state.entries[key];
+        const requirement = resource.kind === "package" ? opts.packageRequirements?.[key] : undefined;
+        if (resource.kind === "package" && requirement) {
+          if (!("version" in current)) {
+            throw new Error(`Activation did not satisfy package version requirement: ${key}`);
+          }
+          const initial = before.get(key);
+          if (requirement.exact) {
+            effectiveWindowsPackageVersion(resource.id, requirement, current.version);
+          } else if (outcome?.deferred?.has(key) && !isComparableWindowsPackageVersion(current.version)) {
+            throw new Error(`Activation did not satisfy package version requirement: ${key}`);
+          } else if (isComparableWindowsPackageVersion(current.version) &&
+                     compareWindowsPackageVersions(resource.id, current.version, requirement.version) < 0) {
+            if (!outcome?.deferred?.has(key) || !initial || !("version" in initial) || initial.version !== current.version) {
+              throw new Error(`Activation did not satisfy package version requirement: ${key}`);
+            }
+            // Record only the observed version, keeping the usual ownership and shared-host checks.
+            opts.onPending?.(key);
+          }
+          if (!requirement.exact && initial && "version" in initial &&
+              (comparePackageSnapshots(resource.id, current, initial) ?? 0) < 0) {
+            throw new Error(`Activation unexpectedly downgraded package: ${key}`);
+          }
         }
-        if (requirement.exact) {
-          effectiveWindowsPackageVersion(resource.id, requirement, current.version);
-        } else if (isComparableWindowsPackageVersion(current.version) &&
-                   compareWindowsPackageVersions(resource.id, current.version, requirement.version) < 0) {
-          throw new Error(`Activation did not satisfy package version requirement: ${key}`);
+        const anyVersion = resource.kind === "package" && opts.anyVersionPackages?.has(key) === true;
+        if (!anyVersion && entry && entry.owners.some((owner) => owner !== opts.owner) && !sameSnapshot(current, entry.snapshot)) {
+          const change = resource.kind === "package" && requirement && !requirement.exact &&
+            entry.packageExact === false && "version" in current && entry.snapshot && "version" in entry.snapshot
+            ? comparePackageSnapshots(resource.id, current, entry.snapshot) : 0;
+          if (change !== undefined && change <= 0) {
+            throw new Error(`Activation changed a resource required by another workspace/host: ${key}`);
+          }
         }
-        const initial = before.get(key);
-        if (!requirement.exact && initial && "version" in initial &&
-            (comparePackageSnapshots(resource.id, current, initial) ?? 0) < 0) {
-          throw new Error(`Activation unexpectedly downgraded package: ${key}`);
-        }
+        after.set(key, current);
       }
-      const anyVersion = resource.kind === "package" && opts.anyVersionPackages?.has(key) === true;
-      if (!anyVersion && entry && entry.owners.some((owner) => owner !== opts.owner) && !sameSnapshot(current, entry.snapshot)) {
-        const change = resource.kind === "package" && requirement && !requirement.exact &&
-          entry.packageExact === false && "version" in current && entry.snapshot && "version" in entry.snapshot
-          ? comparePackageSnapshots(resource.id, current, entry.snapshot) : 0;
-        if (change !== undefined && change <= 0) {
-          throw new Error(`Activation changed a resource required by another workspace/host: ${key}`);
-        }
-      }
-      after.set(key, current);
-    }
+    };
+    if (outcome?.changed !== false && opts.verify) await opts.verify(verify);
+    else await verify();
     for (const [key, entry] of Object.entries(state.entries)) {
       if (opts.retained?.has(key)) continue;
       entry.owners = entry.owners.filter((owner) => owner !== opts.owner);
