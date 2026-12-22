@@ -100,7 +100,11 @@ export default workspace({ inputs: {}, hosts: [
       const output = run(directory, ["apply", "--dry", "--host", "test"]);
       expect(output).toContain("2605.7.2");
       expect(output).toContain("nixos.aarch64.wsl");
-      expect(run(directory, ["update", "--windows", "nixos-wsl", "--dry"])).toContain("NixOS-WSL images");
+      const preview = run(directory, ["update", "--windows", "nixos-wsl", "--dry"]);
+      expect(preview).toContain("New (3)");
+      for (const architecture of ["x64", "arm64"]) {
+        expect(preview).toContain(`NixOS-WSL ${architecture} (new distros only)  2605.7.2`);
+      }
       await expect(readFile(join(directory, "winix-windows.lock"))).rejects.toMatchObject({ code: "ENOENT" });
       await expect(readFile(join(directory, ".winix", "out", "test", "resources.json"))).rejects.toMatchObject({ code: "ENOENT" });
       const lockPath = join(directory, "winix-windows.lock");
@@ -114,7 +118,9 @@ export default workspace({ inputs: {}, hosts: [
         }])),
       });
       await writeFile(lockPath, previous);
-      run(directory, ["update", "--windows", "nixos-wsl", "--dry"]);
+      const changes = run(directory, ["update", "--windows", "nixos-wsl", "--dry"]);
+      expect(changes).toContain("Updated (2)");
+      expect(changes).toContain("2405.1 → 2605.7.2");
       expect(await readFile(lockPath, "utf8")).toBe(previous);
       run(directory, ["update", "--windows", "nixos-wsl"]);
       const updated = JSON.parse(await readFile(lockPath, "utf8"));

@@ -3,7 +3,9 @@
 Notable changes per release. Every release, with its downloadable assets, is on
 [GitHub Releases](https://github.com/adrifer/winix/releases).
 
-## 0.5.2
+## 0.5.3
+
+Version 0.5.2 was tagged but never published.
 
 - Windows `winix update` groups updated and new pins first, followed by
   inline pins and up-to-date entries. It shows module repositories, WSL
